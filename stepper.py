@@ -1,8 +1,10 @@
-"""Thể hiện thuật toán trong app: chạy BFS / DFS / UCS TỪNG BƯỚC và highlight dòng code đang chạy.
+"""Thể hiện thuật toán trong app: chạy BFS / DFS / UCS / DLS TỪNG BƯỚC và highlight dòng code đang chạy.
 
   BFSStepper / DFSStepper / UCSStepper
         mỗi lần compute() = đúng 1 vòng `while` của BFS() (bfs.py) / DFS() (dfs.py) / UCS() (ucs.py),
         dùng chính Node, child_node và các hàm frontier (enqueue / dequeue, push / pop, heapq) của notebook
+  DLSStepper
+        chạy recursive_DLS() (dls.py) từng dòng; mỗi lần compute() = đúng 1 lời gọi đệ quy
   SearchMachine
         Next / Prev theo từng dòng code hoặc từng vòng lặp, lưu lịch sử các vòng để lùi lại được
   code_lines / init_trace / step_trace / explain
@@ -14,6 +16,7 @@ from collections import Counter
 
 import bfs
 import dfs
+import dls
 import ucs
 
 
@@ -23,7 +26,8 @@ import ucs
 
 class Step:
     """Một vòng lặp `while` của thuật toán (chỉ lưu phần thay đổi để có thể hoàn tác nhanh)."""
-    __slots__ = ("popped", "added", "kids", "goal", "events", "costs", "stale", "exhaust", "trace", "ops")
+    __slots__ = ("popped", "added", "kids", "goal", "events", "costs", "stale", "exhaust", "trace", "ops",
+                 "rets", "final", "result")
 
     def __init__(self, popped, added, kids, goal, events=(), costs=None, stale=False):
         self.popped = popped      # node vừa lấy ra khỏi frontier
@@ -36,6 +40,9 @@ class Step:
         self.exhaust = False      # sau bước này frontier rỗng (không có lời giải)
         self.trace = None         # [(tag, note)] - các dòng code chạy trong vòng lặp (tính khi cần)
         self.ops = None           # thao tác ứng với từng dòng trong trace
+        self.rets = []            # DLS: các node lần lượt `return` (rời ngăn xếp đệ quy) trong bước này
+        self.final = False        # DLS: bước cuối, DLS() đã trả về kết quả
+        self.result = None        # DLS: kết quả cuối của DLS() ("cutoff" hoặc None) khi không tìm thấy goal
 
 
 def solution_actions(node):
@@ -75,6 +82,7 @@ class SearchAlgorithm:
     name = ""
     frontier_kind = ""            # mô tả cấu trúc frontier, vd "Queue (FIFO)"
     check_goal_at_init = True     # có `if is_goal(problem, node.state)` cho root trước vòng lặp không
+    replay = False                # True: áp dụng / hoàn tác 1 bước bằng cách chạy lại từng thao tác (DLS)
 
     def __init__(self, machine):
         self.m = machine          # SearchMachine giữ frontier (m.q), explored (m.eset), ...
@@ -82,6 +90,14 @@ class SearchAlgorithm:
     def make_root(self):
         """node = Node(problem.initial_state)"""
         raise NotImplementedError
+
+    def start(self, root):
+        """Trạng thái frontier trước vòng lặp: mặc định frontier chỉ có root."""
+        self.push(root)
+
+    def has_next(self):
+        """Còn bước nào để chạy không (khi đã chạy hết các bước trong lịch sử)."""
+        return len(self.m.q) > 0
 
     def goal_test(self, state):
         raise NotImplementedError
@@ -310,10 +326,137 @@ class UCSStepper(SearchAlgorithm):
 
 
 # ##############################################################################
+# DLS chạy từng bước - notebook Buoi7 (dls.py)
+# ##############################################################################
+
+def _fmt_result(result):
+    if result is None:
+        return "None"
+    if result == "cutoff":
+        return '"cutoff"'
+    return f"đường đi {len(result) - 1} bước"
+
+
+class DLSStepper(SearchAlgorithm):
+    """DLS đệ quy: không có frontier / explored như BFS-DFS-UCS.
+
+    Bảng Frontier hiện NGĂN XẾP ĐỆ QUY (root ... node đang xét = các lời gọi recursive_DLS chưa return),
+    bảng Empty hiện các node đã gọi theo thứ tự. Mỗi bước = 1 lời gọi recursive_DLS(node, ...), gồm cả các dòng
+    chạy sau đó (return về hàm cha, xét action kế tiếp) cho tới ngay trước lời gọi đệ quy tiếp theo.
+    """
+    name = "DLS"
+    frontier_kind = "Ngăn xếp đệ quy"
+    check_goal_at_init = False                  # is_goal được kiểm tra bên trong recursive_DLS
+    replay = True
+
+    def __init__(self, machine):
+        super().__init__(machine)
+        self._events = None                     # generator chạy recursive_DLS, dừng ở từng dòng code
+        self._pending = None                    # sự kiện "gọi đệ quy" đã đọc trước, thuộc về bước sau
+
+    def make_root(self):
+        return dls.Node(self.m.problem.initial_state)
+
+    def start(self, root):
+        pass                                    # root chỉ vào ngăn xếp khi recursive_DLS(root, ...) được gọi
+
+    def goal_test(self, state):
+        return dls.is_goal(self.m.problem, state)
+
+    def has_next(self):
+        h = self.m.history
+        return not (h and h[-1].final)
+
+    def push(self, node):
+        self.m.q.append(node)                   # vào hàm: thêm 1 lời gọi lên đỉnh ngăn xếp
+
+    def unpush(self, node):
+        self.m.q.pop()                          # return: lời gọi trên đỉnh ngăn xếp kết thúc
+
+    def frontier_slice(self, start, count):
+        q = self.m.q                            # đỉnh ngăn xếp (lời gọi đang chạy) đứng đầu
+        top = len(q) - 1 - start
+        return [q[top - i] for i in range(count)]
+
+    # ---- chạy recursive_DLS của notebook, phát ra (tag dòng code, ghi chú, thao tác, dữ liệu) ở từng dòng
+    def _run(self):
+        m = self.m
+        result = yield from self._rec(m.root, m.problem, m.limit)
+        yield ("dls_return", f"→ {_fmt_result(result)}", "end", result)
+
+    def _rec(self, node, problem, limit):
+        label = "root" if node.action is None else node.action
+        yield ("rec_def", f"node = {label}, limit = {limit}", "call", node)
+        if dls.is_goal(problem, node.state):
+            yield ("rec_goal", "True", None, None)
+            yield ("rec_return_sol", "", "found", node)
+            return dls.solution(node)
+        yield ("rec_goal", "False", None, None)
+        if limit == 0:
+            yield ("rec_limit", "True", None, None)
+            yield ("rec_return_cutoff", '"cutoff"', "ret", node)
+            return "cutoff"
+        yield ("rec_limit", "False", None, None)
+        cutoff_occurred = False
+        yield ("rec_flag_init", "", None, None)
+        for action in problem.actions(node.state):
+            yield ("rec_for", f"action = '{action}'", None, None)
+            child = dls.child_node(problem, node, action)
+            yield ("rec_child", f"depth = {child.depth}", None, None)
+            yield ("rec_call", f"limit - 1 = {limit - 1}", None, None)
+            result = yield from self._rec(child, problem, limit - 1)
+            yield ("rec_call", f"result = {_fmt_result(result)}", None, None)
+            if result == "cutoff":
+                yield ("rec_is_cutoff", "True", None, None)
+                cutoff_occurred = True
+                yield ("rec_set_flag", "", None, None)
+            else:
+                yield ("rec_is_cutoff", "False", None, None)
+                if result is not None:
+                    yield ("rec_not_none", "True", None, None)
+                    yield ("rec_return_result", "", "ret", node)
+                    return result
+                yield ("rec_not_none", "False", None, None)
+        if cutoff_occurred:
+            yield ("rec_if_flag", "True", None, None)
+            yield ("rec_return_cutoff2", '"cutoff"', "ret", node)
+            return "cutoff"
+        yield ("rec_if_flag", "False", None, None)
+        yield ("rec_return_none", "None", "ret", node)
+        return None
+
+    def compute(self):
+        if self._events is None:
+            self._events = self._run()
+        ev, self._pending = self._pending or next(self._events), None
+        tag, note, op, node = ev                # luôn là 1 lời gọi recursive_DLS(node, ...)
+        trace, ops, rets = [(tag, note)], ["call"], []
+        goal, final, result = None, False, None
+        for tag, note, op, data in self._events:
+            if op == "call":                    # lời gọi đệ quy kế tiếp -> thuộc bước sau
+                self._pending = (tag, note, op, data)
+                break
+            trace.append((tag, note))
+            ops.append(op)
+            if op == "ret":
+                rets.append(data)
+            elif op == "found":                 # return solution(node) -> dừng, ngăn xếp = đường đi
+                goal = data
+                break
+            elif op == "end":                   # DLS() trả về "cutoff" / None
+                final, result = True, data
+                break
+        st = Step(node, True, [node], goal)
+        st.trace, st.ops, st.rets, st.final, st.result = trace, ops, rets, final, result
+        st.exhaust = final and goal is None
+        return st
+
+
+# ##############################################################################
 # Danh sách thuật toán: tên -> lớp (thêm thuật toán mới: thêm 1 dòng ở đây)
 # ##############################################################################
 
-ALGORITHMS = {cls.name: cls for cls in (BFSStepper, DFSStepper, UCSStepper)}
+ALGORITHMS = {cls.name: cls for cls in (BFSStepper, DFSStepper, UCSStepper, DLSStepper)}
 
 
 # ##############################################################################
@@ -329,15 +472,16 @@ class SearchMachine:
     """Vị trí hiện tại = (cursor, sub): đã chạy xong `cursor` vòng lặp, và đã chạy `sub` dòng
     của vòng lặp kế tiếp (sub = 0 nghĩa là chưa bắt đầu vòng đó)."""
 
-    def __init__(self, problem, algo, tracer=None):
+    def __init__(self, problem, algo, tracer=None, limit=None):
         self.problem = problem
         self.algo = algo                      # tên thuật toán, khóa trong ALGORITHMS
+        self.limit = limit                    # DLS: giới hạn độ sâu
         self.tracer = tracer                  # (algo, step, exhausted_after) -> [(tag, note)]
         self.sub = 0
         self.q = []                           # frontier: Queue / Stack (list) hoặc heap của UCS
         self.strategy = ALGORITHMS[algo](self)
         self.root = self.strategy.make_root()
-        self.strategy.push(self.root)
+        self.strategy.start(self.root)
         self.fcount = Counter({self.root.state: 1})
         self.explored = []                    # theo thứ tự thăm
         self.enodes = []                      # node tương ứng với từng state trong explored (để biết chi phí)
@@ -357,8 +501,8 @@ class SearchMachine:
 
     @property
     def exhausted(self):
-        return (self.found is None and self.frontier_len == 0 and self.sub == 0
-                and self.cursor == len(self.history))
+        return (self.found is None and self.sub == 0 and self.cursor == len(self.history)
+                and not self.strategy.has_next())
 
     @property
     def iteration(self):
@@ -366,7 +510,7 @@ class SearchMachine:
         return self.cursor + (1 if self.sub else 0)
 
     def can_next(self):
-        return self.found is None and (self.sub > 0 or self.cursor < len(self.history) or self.frontier_len > 0)
+        return self.found is None and (self.sub > 0 or self.cursor < len(self.history) or self.strategy.has_next())
 
     def can_prev(self):
         return self.cursor > 0 or self.sub > 0
@@ -396,14 +540,14 @@ class SearchMachine:
         if st is None:
             return []
         ops = self.ops_of(st)
-        n = sum(1 for o in ops[:i + 1] if o == "push")
+        n = sum(1 for o in ops[:i + 1] if o in ("push", "call"))
         return st.kids[:n]
 
     def added_in_active(self):
         st, i = self.active_pos()
         if st is None or not st.added:
             return False
-        return "add" in self.ops_of(st)[:i + 1]
+        return any(o in ("add", "call") for o in self.ops_of(st)[:i + 1])
 
     def trace_of(self, st):
         if st.trace is None:
@@ -506,7 +650,8 @@ class SearchMachine:
     # ---- nội bộ
     def _new_step(self):
         step = self.strategy.compute()
-        step.exhaust = step.goal is None and self.frontier_len - 1 + len(step.kids) == 0
+        if not self.strategy.replay:
+            step.exhaust = step.goal is None and self.frontier_len - 1 + len(step.kids) == 0
         self.history.append(step)
         return step
 
@@ -534,6 +679,21 @@ class SearchMachine:
             self._add_kid(st.kids[j]) if not undo else self._del_kid(st.kids[j])
         elif op == "found":
             self.found = None if undo else st.goal
+        elif op == "call":                    # DLS: vào recursive_DLS(node) -> lên đỉnh ngăn xếp, ghi vào Empty
+            if not undo:
+                self.strategy.push(st.popped)
+                self._explore(st.popped)
+                self.current = st.popped
+            else:
+                self.strategy.unpush(st.popped)
+                self._unexplore(st.popped)
+                self.current = self.history[self.cursor - 1].popped if self.cursor > 0 else None
+        elif op == "ret":                     # DLS: return -> lời gọi trên đỉnh ngăn xếp kết thúc
+            j = sum(1 for o in ops[:i] if o == "ret")
+            if not undo:
+                self.strategy.unpush(st.rets[j])
+            else:
+                self.strategy.push(st.rets[j])
 
     def _explore(self, node):
         self.explored.append(node.state)
@@ -553,7 +713,18 @@ class SearchMachine:
         self.strategy.unpush(k)
         self.fcount[k.state] -= 1
 
+    def _replay(self, st, undo):
+        """Áp dụng / hoàn tác cả bước bằng cách chạy lại lần lượt từng thao tác trong trace (DLS)."""
+        ops = self.ops_of(st)
+        order = range(len(ops) - 1, -1, -1) if undo else range(len(ops))
+        for i in order:
+            self._op(st, ops[i], ops, i, undo)
+
     def _apply(self, st):
+        if self.strategy.replay:
+            self._replay(st, undo=False)
+            self.cursor += 1
+            return
         self.strategy.pop()
         self.fcount[st.popped.state] -= 1
         if st.added:
@@ -566,6 +737,9 @@ class SearchMachine:
 
     def _undo(self, st):
         self.cursor -= 1
+        if self.strategy.replay:
+            self._replay(st, undo=True)
+            return
         for k in reversed(st.kids):
             self._del_kid(k)
         if st.added:
@@ -585,7 +759,7 @@ def _q(v):
     return repr(v).replace("'", '"')
 
 
-def code_lines(algo, game, initial, goal):
+def code_lines(algo, game, initial, goal, limit=None):
     """Trả về list[(text, tag)]: code của notebook; tag dùng để map bước thuật toán -> dòng code."""
     if algo == "BFS":           # notebook Buoi4 - cell 10
         body = [
@@ -640,6 +814,33 @@ def code_lines(algo, game, initial, goal):
             ("", None),
             ("    return None, None", "return_none"),
         ]
+    elif algo == "DLS":         # notebook Buoi7 - cell 5, 6
+        body = [
+            ("# hàm đệ quy tìm kiếm giới hạn độ sâu", None),
+            ("def recursive_DLS(node, problem, limit):", "rec_def"),
+            ("    if is_goal(problem, node.state):", "rec_goal"),
+            ("        return solution(node)", "rec_return_sol"),
+            ("    elif limit == 0:", "rec_limit"),
+            ('        return "cutoff"', "rec_return_cutoff"),
+            ("    else:", None),
+            ("        cutoff_occurred = False", "rec_flag_init"),
+            ("        for action in problem.actions(node.state):", "rec_for"),
+            ("            child = child_node(problem, node, action)", "rec_child"),
+            ("            result = recursive_DLS(child, problem, limit - 1)", "rec_call"),
+            ('            if result == "cutoff":', "rec_is_cutoff"),
+            ("                cutoff_occurred = True", "rec_set_flag"),
+            ("            elif result is not None:", "rec_not_none"),
+            ("                return result", "rec_return_result"),
+            ("        if cutoff_occurred:", "rec_if_flag"),
+            ('            return "cutoff"', "rec_return_cutoff2"),
+            ("        else:", None),
+            ("            return None", "rec_return_none"),
+            ("", None),
+            ("# hàm thuật toán DLS (Depth-Limited Search)", None),
+            ("def DLS(problem, limit):", "dls_def"),
+            ("    node = Node(problem.initial_state)", "dls_node"),
+            ("    return recursive_DLS(node, problem, limit)", "dls_return"),
+        ]
     else:                       # notebook Buoi5 - cell 9
         body = [
             ("def DFS(problem):", "def"),
@@ -687,7 +888,10 @@ def code_lines(algo, game, initial, goal):
                       ("    return 2", "setup_cost")]
         setup.append(("problem = Problem(initial, goal, actions_vacuum, result_vacuum"
                       + (", step_cost_vacuum)" if ucs_ else ")"), "setup_problem"))
-    setup.append(((f"path, cost = {algo}(problem)" if ucs_ else f"path = {algo}(problem)"), "call"))
+    if algo == "DLS":           # Buoi7 - cell 8, 10: result = DLS(problem, limit)
+        setup += [(f"limit = {limit}", "setup_limit"), ("result = DLS(problem, limit)", "call")]
+    else:
+        setup.append(((f"path, cost = {algo}(problem)" if ucs_ else f"path = {algo}(problem)"), "call"))
     return body + [("", None)] + setup
 
 
@@ -695,8 +899,12 @@ def _node_label(node):
     return "root" if node.action is None else node.action
 
 
-def init_trace(algo, root_is_goal):
+def init_trace(algo, root_is_goal, limit=None):
     """Các dòng chạy trước vòng lặp: tạo problem, gọi hàm, khởi tạo frontier."""
+    if algo == "DLS":       # DLS: gọi DLS(problem, limit) -> tạo root -> gọi recursive_DLS(root, ...)
+        return [("setup_init", ""), ("setup_goal", ""), ("setup_problem", ""), ("setup_limit", f"limit = {limit}"),
+                ("call", ""), ("dls_def", f"limit = {limit}"), ("dls_node", "node = root"),
+                ("dls_return", "gọi recursive_DLS(root)")]
     t = [("setup_init", ""), ("setup_goal", "")]
     if algo == "UCS":
         t.append(("setup_cost", ""))
@@ -767,6 +975,8 @@ def explain(algo, trace, i):
         if tg == "for":
             action = nt.split("=", 1)[-1].strip()
             break
+    if algo == "DLS":
+        return _explain_dls(tag, note, action)
     fr = {"BFS": "Queue", "DFS": "Stack"}.get(algo, "Priority Queue")
     if tag == "while":
         return (f"{fr} chưa rỗng → vào vòng lặp." if note == "True"
@@ -814,4 +1024,48 @@ def explain(algo, trace, i):
         return f"Đưa node con ({action}) vào Frontier."
     if tag == "return_none":
         return "Không còn node nào để xét → không có lời giải."
+    return ""
+
+
+def _explain_dls(tag, note, action):
+    """Giải thích các dòng của recursive_DLS / DLS (notebook Buoi7)."""
+    if tag == "rec_def":
+        return f"Gọi đệ quy recursive_DLS: {note} → thêm vào ngăn xếp đệ quy."
+    if tag == "rec_goal":
+        return "Node này là goal!" if note == "True" else "Node này chưa phải goal."
+    if tag == "rec_return_sol":
+        return "Trả về đường đi từ root tới node goal → dừng (ngăn xếp đệ quy chính là đường đi)."
+    if tag == "rec_limit":
+        return ("Đã hết độ sâu cho phép (limit = 0) → không đi sâu thêm." if note == "True"
+                else "Còn độ sâu → xét các node con.")
+    if tag in ("rec_return_cutoff", "rec_return_cutoff2"):
+        return 'Trả về "cutoff" (chạm giới hạn độ sâu) cho hàm gọi nó; lời gọi này rời ngăn xếp.'
+    if tag == "rec_flag_init":
+        return "Đánh dấu: chưa có nhánh con nào bị cắt (cutoff)."
+    if tag == "rec_for":
+        return f"Xét hành động {action}."
+    if tag == "rec_child":
+        return f"Sinh node con bằng hành động {action} ({note})."
+    if tag == "rec_call":
+        if note.startswith("result"):
+            return f"Lời gọi đệ quy của con {action} đã xong: {note}."
+        return f"Gọi đệ quy cho node con {action} với {note}."
+    if tag == "rec_is_cutoff":
+        return "Nhánh con bị cắt vì chạm giới hạn độ sâu." if note == "True" else "Nhánh con không bị cắt."
+    if tag == "rec_set_flag":
+        return "Ghi nhận: có nhánh con bị cutoff."
+    if tag == "rec_not_none":
+        return ("Nhánh con tìm thấy goal → trả đường đi lên trên." if note == "True"
+                else "Nhánh con không có lời giải (None) → xét hành động kế tiếp.")
+    if tag == "rec_return_result":
+        return "Trả đường đi tìm được lên hàm gọi nó."
+    if tag == "rec_if_flag":
+        return ("Đã xét hết con, có nhánh bị cutoff." if note == "True"
+                else "Đã xét hết con, không nhánh nào bị cutoff.")
+    if tag == "rec_return_none":
+        return "Trả về None: nhánh này chắc chắn không có lời giải; lời gọi này rời ngăn xếp."
+    if tag == "dls_return":
+        if "cutoff" in note:
+            return 'DLS trả về "cutoff": không tìm thấy goal trong giới hạn độ sâu → thử limit lớn hơn.'
+        return "DLS trả về None: không có lời giải (dù không bị giới hạn độ sâu)."
     return ""
