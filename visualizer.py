@@ -450,7 +450,7 @@ def draw_vacuum_state(surf, rect, state):
 
 
 def _cost_pill(surf, rect, cost):
-    label = f"g={cost}"
+    label = cost if isinstance(cost, str) else f"g={cost}"
     c = pygame.Rect(0, 0, text_width(label, 10, True) + 10, 15)
     c.midbottom = (rect.centerx, rect.bottom + 6)
     rrect(surf, (44, 52, 84), c, 7, 1, COL["border"])
@@ -1241,7 +1241,8 @@ PATH_RECT = pygame.Rect(_RIGHT_X, _ROW3_Y, _RIGHT_W, 290)
 PAGE_H = INPUT_RECT.bottom + GAP
 
 GAMES = [("puzzle", "8-Puzzle"), ("vacuum", "Vacuum Robot")]
-ALGOS = [("BFS", "BFS"), ("DFS", "DFS"), ("UCS", "UCS"), ("DLS", "DLS")]
+ALGOS = [("BFS", "BFS"), ("DFS", "DFS"), ("UCS", "UCS"), ("DLS", "DLS"), ("IDS", "IDS"), ("GBFS", "GBFS"),
+         ("A*", "A*")]
 # DLS: giới hạn độ sâu mặc định cho từng trò (giống phần chạy thử của notebook Buoi7)
 DLS_LIMIT_DEFAULT = {"puzzle": 2, "vacuum": 3}
 DLS_LIMIT_MAX = 30
@@ -1441,6 +1442,42 @@ class App:
         return self.algo == "DLS"
 
     @property
+    def is_rec(self):
+        """Thuật toán đệ quy (DLS, IDS): Frontier = ngăn xếp đệ quy, mỗi bước = 1 lời gọi."""
+        return self.algo in ("DLS", "IDS")
+
+    @property
+    def is_heur(self):
+        """Thuật toán có heuristic (GBFS, A*)."""
+        return self.algo in ("GBFS", "A*")
+
+    @property
+    def has_cost(self):
+        """Thuật toán trả về chi phí đường đi (UCS, GBFS, A*)."""
+        return self.algo in ("UCS", "GBFS", "A*")
+
+    @property
+    def cur_limit(self):
+        """Giới hạn độ sâu đang chạy: DLS = limit đã chọn; IDS = limit của lần lặp hiện tại."""
+        if self.algo == "IDS":
+            st = self.machine.active_step()
+            return st.lim if st is not None and st.lim is not None else 0
+        return self.limit
+
+    def h_of(self, node):
+        return self.problem.heuristic(node.state)
+
+    def card_tag(self, node):
+        """Nhãn nhỏ dưới thẻ node: g (UCS), h (GBFS), f = g + h (A*)."""
+        if self.algo == "UCS":
+            return node.path_cost
+        if self.algo == "GBFS":
+            return f"h={self.h_of(node)}"
+        if self.algo == "A*":
+            return f"f={node.path_cost + self.h_of(node)}"
+        return None
+
+    @property
     def limit(self):
         """DLS: giới hạn độ sâu đang dùng cho trò hiện tại."""
         return self.limits[self.game]
@@ -1460,15 +1497,16 @@ class App:
     def print_path(self):
         """In đường đi ra terminal giống output của notebook."""
         m = self.machine
-        total = f", total cost = {m.found.path_cost}" if self.is_ucs else ""
-        if self.is_dls:
-            total = f", limit = {self.limit}"
+        total = f", total cost = {m.found.path_cost}" if self.has_cost else ""
+        if self.is_rec:
+            total = f", {'limit' if self.is_dls else 'depth'} = {self.cur_limit}"
         out = [f"\n===== {self.algo} - {GAME_NAMES[self.game]}: path = {len(m.path_actions())} steps{total} ====="]
         acts = [None] + m.path_actions()
         costs = solution_costs(m.found)
         for i, st in enumerate(m.path_states()):
             out.append(f"Step {i}:" + (f"  ({acts[i]})" if acts[i] else "")
-                       + (f"  g = {costs[i]}" if self.is_ucs else ""))
+                       + (f"  g = {costs[i]}" if self.is_ucs else "")
+                       + (f"  h = {self.problem.heuristic(st)}" if self.is_heur else ""))
             if self.game == "puzzle":
                 out += ["[" + " ".join(map(str, row)) + "]" for row in st]
             else:
@@ -1840,7 +1878,10 @@ class App:
         txt, sub = {"BFS": ("Queue · FIFO", "Duyệt theo chiều rộng"),
                     "DFS": ("Stack · LIFO", "Duyệt theo chiều sâu"),
                     "UCS": ("Priority Queue", "Tìm kiếm chi phí đồng nhất"),
-                    "DLS": ("Đệ quy", "Giới hạn độ sâu")}[self.algo]
+                    "DLS": ("Đệ quy", "Giới hạn độ sâu"),
+                    "IDS": ("Đệ quy", "Lặp sâu dần"),
+                    "GBFS": ("Priority Queue theo h", "Tham lam theo heuristic"),
+                    "A*": ("Priority Queue theo f = g + h", "Tìm kiếm A*")}[self.algo]
         chip = self._chip_rect()
         rrect(s, COL["panel"], chip, 14, 1, COL["border"])
         draw_text(s, f"{self.algo} — {sub}", (chip.x + 16, chip.y + 9), 14, COL["text"], True)
@@ -1851,6 +1892,11 @@ class App:
             draw_text(s, str(self.limit), (mid, chip.y + 37), 15, COL["orange"], True, "center")
             self.btn_lim_minus.draw(s)
             self.btn_lim_plus.draw(s)
+        elif self.algo == "IDS":
+            draw_text(s, f"Đệ quy · DLS với limit = 0, 1, 2, …  · đang thử limit = {self.cur_limit}",
+                      (chip.x + 16, chip.y + 30), 11, COL["muted"])
+        elif self.is_heur:
+            draw_text(s, f"{txt} · check goal khi lấy ra", (chip.x + 16, chip.y + 30), 11, COL["muted"])
         else:
             draw_text(s, f"Frontier: {txt}  ·  check goal: " + ("khi sinh con" if self.algo == "BFS" else "khi lấy ra"),
                       (chip.x + 16, chip.y + 30), 12, COL["muted"])
@@ -1883,10 +1929,13 @@ class App:
         if self.is_ucs and node:
             act = (f"{act} (+{node.path_cost - node.parent.path_cost}) · g={node.path_cost}" if node.parent
                    else f"— · g={node.path_cost}")
-        if self.is_dls and node:
-            act = f"{act} · depth {node.depth}/{self.limit}"
+        if self.is_rec and node:
+            act = f"{act} · depth {node.depth}/{self.cur_limit}"
+        if self.is_heur and node:
+            act = (f"{act} · h={self.h_of(node)}" if self.algo == "GBFS"
+                   else f"{act} · g={node.path_cost} h={self.h_of(node)}")
         rows = [
-            ("Lời gọi" if self.is_dls else "Vòng lặp", str(m.iteration) + (" (đang chạy)" if m.sub else "")),
+            ("Lời gọi" if self.is_rec else "Vòng lặp", str(m.iteration) + (" (đang chạy)" if m.sub else "")),
             ("Frontier", str(m.frontier_len)),
             ("Empty", str(len(m.explored))),
             ("Hành động", act),
@@ -1908,8 +1957,10 @@ class App:
             text, color, icon = f"Phát lại {self.play_idx}/{len(self.play_states) - 1}", COL["accent"], "play"
         elif m.found is not None:
             text, color, icon = f"Tìm thấy goal · {len(m.path_actions())} bước", COL["green"], "check"
-            if self.is_ucs:
+            if self.has_cost:
                 text = f"Tìm thấy goal · chi phí {m.found.path_cost}"
+            elif self.algo == "IDS":
+                text = f"Tìm thấy goal ở depth = {self.cur_limit}"
         elif self.dls_cutoff:
             text, color, icon = f"Cutoff · chạm giới hạn độ sâu {self.limit}", COL["orange"], "warn"
         elif m.exhausted:
@@ -1938,7 +1989,7 @@ class App:
         m = self.machine
         R = NODE_RECT
         draw_panel(s, R, "Node", COL["accent"],
-                   subtitle="lời gọi đệ quy gần nhất" if self.is_dls else "vừa lấy ra khỏi Frontier")
+                   subtitle="lời gọi đệ quy gần nhất" if self.is_rec else "vừa lấy ra khỏi Frontier")
         node = m.current
         goal = self.inp.goal_state()
         gl = goal if self.game == "puzzle" else None
@@ -1956,7 +2007,7 @@ class App:
             is_goal = m.found is node                                     # DFS / root là goal
             fade = int(120 + 135 * min(1, self.node_age / 0.3))
             paint_card(s, card, self.game, node.state, gl, COL["green"] if is_goal else COL["accent"], 2, alpha=fade)
-            tr = draw_text(s, f"{'Lời gọi' if self.is_dls else 'Vòng lặp'} {m.iteration}", (x, card.y), 17,
+            tr = draw_text(s, f"{'Lời gọi' if self.is_rec else 'Vòng lặp'} {m.iteration}", (x, card.y), 17,
                            COL["green"] if is_goal else COL["text"], True)
             if is_goal:
                 pg = pygame.Rect(tr.right + 8, tr.y + 3, 48, 20)
@@ -1967,6 +2018,13 @@ class App:
             if self.is_ucs:
                 step_c = f" (+{node.path_cost - node.parent.path_cost})" if node.parent else ""
                 draw_text(s, f"Chi phí g(n): {node.path_cost}{step_c}", (x, card.y + 66), 13, COL["orange"], True)
+            elif self.algo == "GBFS":
+                draw_text(s, f"h(n) = {self.h_of(node)}  ·  g(n) = {node.path_cost}", (x, card.y + 66), 13,
+                          COL["orange"], True)
+            elif self.algo == "A*":
+                hv = self.h_of(node)
+                draw_text(s, f"f = g + h = {node.path_cost} + {hv} = {node.path_cost + hv}", (x, card.y + 66), 13,
+                          COL["orange"], True)
             st, i = m.active_pos()
             if child_goal:
                 msg = f"Con '{m.found.action}' là goal → hiện ở cuối Frontier (thẻ GOAL) → dừng."
@@ -1998,8 +2056,10 @@ class App:
 
         # --- Frontier
         kind = {"BFS": "Queue · FIFO", "DFS": "Stack · LIFO", "UCS": "Priority Queue · g nhỏ nhất trước",
-                "DLS": "ngăn xếp đệ quy · đường đi đang xét"}[self.algo]
-        head_tag = {"BFS": "HEAD", "DFS": "TOP", "UCS": "MIN", "DLS": "TOP"}[self.algo]
+                "DLS": "ngăn xếp đệ quy · đường đi đang xét", "IDS": "ngăn xếp đệ quy · đường đi đang xét",
+                "GBFS": "Priority Queue · h nhỏ nhất trước", "A*": "Priority Queue · f = g + h nhỏ nhất"}[self.algo]
+        head_tag = {"BFS": "HEAD", "DFS": "TOP", "UCS": "MIN", "DLS": "TOP", "IDS": "TOP", "GBFS": "MIN",
+                    "A*": "MIN"}[self.algo]
         goal_node = m.found if (m.found is not None and m.found is not m.current) else None
         draw_panel(s, FRONT_RECT, "Frontier", COL["orange"],
                    subtitle=kind,
@@ -2021,7 +2081,7 @@ class App:
                 bw = 2
             tag = head_tag if idx == 0 else None
             paint_card(surf, rect, self.game, node.state, gl, border, bw, a, tag, COL["orange"],
-                       node.path_cost if self.is_ucs else None)
+                       self.card_tag(node))
 
         n_front = m.frontier_len
 
@@ -2044,11 +2104,12 @@ class App:
                     a = int(70 + 185 * min(1, age / 0.35))
                 border = mix(COL["accent"], COL["border"], min(0.5, age / 1.6) if just else 0.5)
                 bw = 2
-            cost = m.enodes[len(m.enodes) - 1 - idx].path_cost if self.is_ucs else None
+            cost = self.card_tag(m.enodes[len(m.enodes) - 1 - idx])
             paint_card(surf, rect, self.game, state, gl, border, bw, a, "MỚI" if fresh else None, COL["accent"], cost)
 
         draw_panel(s, EMPTY_RECT, "Empty", COL["gray"],
-                   subtitle="đã gọi đệ quy (DLS không có explored)" if self.is_dls else "đã thăm (explored)",
+                   subtitle={"DLS": "đã gọi đệ quy (DLS không có explored)",
+                             "IDS": "đã gọi trong lần lặp hiện tại"}.get(self.algo, "đã thăm (explored)"),
                    badge=f"{len(m.explored)} node", badge_color=COL["gray"])
         self.empty_list.draw(s, len(m.explored), m.explored_slice, paint_empty, "Chưa thăm node nào")
 
@@ -2058,7 +2119,7 @@ class App:
         states = m.path_states()
         acts = m.path_actions()
         draw_panel(s, R, "Đường đi", COL["green"], subtitle="từ trạng thái đầu đến goal",
-                   badge=(f"{len(acts)} bước" + (f" · chi phí {m.found.path_cost}" if self.is_ucs else ""))
+                   badge=(f"{len(acts)} bước" + (f" · chi phí {m.found.path_cost}" if self.has_cost else ""))
                    if m.found else None, badge_color=COL["green"])
         if m.found is None:
             msg = "Không có lời giải." if m.exhausted else "Chưa tìm thấy goal — đường đi sẽ hiện ở đây."
@@ -2094,13 +2155,15 @@ class App:
             is_last = idx == last_i
             border = COL["green"] if is_last else (COL["accent"] if idx == 0 else COL["border"])
             tag = "START" if idx == 0 else acts[idx - 1]
-            if self.is_ucs and idx:
+            if self.has_cost and idx:
                 tag += f" +{costs[idx] - costs[idx - 1]}"
             paint_card(surf, card, self.game, state, gl, border, 2 if (is_last or idx == 0) else 1, 255, tag,
                        COL["green"] if is_last else COL["accent"])
             label = f"Bước {idx}" + (" · GOAL" if is_last else "")
             if self.is_ucs:
                 label = f"g={costs[idx]}" + (" · GOAL" if is_last else "")
+            elif self.is_heur:              # giống notebook: in h của từng bước
+                label = f"h={self.problem.heuristic(state)}" + (" · GOAL" if is_last else "")
             draw_text(surf, label, (card.centerx, card.bottom + 5), 11,
                       COL["green"] if is_last else COL["muted"], True, "midtop")
             if not is_last and (idx % cols) != cols - 1:

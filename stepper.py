@@ -1,10 +1,14 @@
-"""Thể hiện thuật toán trong app: chạy BFS / DFS / UCS / DLS TỪNG BƯỚC và highlight dòng code đang chạy.
+"""Thể hiện thuật toán trong app: chạy BFS / DFS / UCS / DLS / IDS / GBFS / A* TỪNG BƯỚC và highlight dòng code.
 
   BFSStepper / DFSStepper / UCSStepper
         mỗi lần compute() = đúng 1 vòng `while` của BFS() (bfs.py) / DFS() (dfs.py) / UCS() (ucs.py),
         dùng chính Node, child_node và các hàm frontier (enqueue / dequeue, push / pop, heapq) của notebook
-  DLSStepper
-        chạy recursive_DLS() (dls.py) từng dòng; mỗi lần compute() = đúng 1 lời gọi đệ quy
+  DLSStepper / IDSStepper
+        chạy recursive_DLS() (dls.py / ids.py) từng dòng; mỗi lần compute() = đúng 1 lời gọi đệ quy
+        (IDS: thêm vòng lặp tăng dần giới hạn độ sâu bên ngoài)
+  GBFSStepper / AStarStepper
+        mỗi lần compute() = đúng 1 vòng `while` của GBFS() (gbfs.py) / A_star() (astar.py), dùng chính
+        PriorityQueue / insert / pop / find / in_frontier / remove của notebook
   SearchMachine
         Next / Prev theo từng dòng code hoặc từng vòng lặp, lưu lịch sử các vòng để lùi lại được
   code_lines / init_trace / step_trace / explain
@@ -14,9 +18,12 @@ import heapq
 import time
 from collections import Counter
 
+import astar
 import bfs
 import dfs
 import dls
+import gbfs
+import ids
 import ucs
 
 
@@ -27,7 +34,7 @@ import ucs
 class Step:
     """Một vòng lặp `while` của thuật toán (chỉ lưu phần thay đổi để có thể hoàn tác nhanh)."""
     __slots__ = ("popped", "added", "kids", "goal", "events", "costs", "stale", "exhaust", "trace", "ops",
-                 "rets", "final", "result")
+                 "rets", "final", "result", "removed", "prios", "saved", "lim")
 
     def __init__(self, popped, added, kids, goal, events=(), costs=None, stale=False):
         self.popped = popped      # node vừa lấy ra khỏi frontier
@@ -43,6 +50,10 @@ class Step:
         self.rets = []            # DLS: các node lần lượt `return` (rời ngăn xếp đệ quy) trong bước này
         self.final = False        # DLS: bước cuối, DLS() đã trả về kết quả
         self.result = None        # DLS: kết quả cuối của DLS() ("cutoff" hoặc None) khi không tìm thấy goal
+        self.lim = None           # DLS / IDS: giới hạn độ sâu của lần gọi DLS đang chạy
+        self.saved = None         # IDS: bảng Empty trước khi xóa để chạy lần lặp mới (để hoàn tác)
+        self.removed = []         # GBFS / A*: các node cũ bị remove khỏi frontier (thay bằng node con tốt hơn)
+        self.prios = []           # GBFS / A*: (node con, độ ưu tiên con, độ ưu tiên node cũ hoặc None) theo event
 
 
 def solution_actions(node):
@@ -348,20 +359,22 @@ class DLSStepper(SearchAlgorithm):
     frontier_kind = "Ngăn xếp đệ quy"
     check_goal_at_init = False                  # is_goal được kiểm tra bên trong recursive_DLS
     replay = True
+    mod = dls                                   # module notebook chứa Node, is_goal, child_node, solution
 
     def __init__(self, machine):
         super().__init__(machine)
         self._events = None                     # generator chạy recursive_DLS, dừng ở từng dòng code
         self._pending = None                    # sự kiện "gọi đệ quy" đã đọc trước, thuộc về bước sau
+        self._lim = machine.limit               # giới hạn độ sâu đang chạy
 
     def make_root(self):
-        return dls.Node(self.m.problem.initial_state)
+        return self.mod.Node(self.m.problem.initial_state)
 
     def start(self, root):
         pass                                    # root chỉ vào ngăn xếp khi recursive_DLS(root, ...) được gọi
 
     def goal_test(self, state):
-        return dls.is_goal(self.m.problem, state)
+        return self.mod.is_goal(self.m.problem, state)
 
     def has_next(self):
         h = self.m.history
@@ -387,10 +400,10 @@ class DLSStepper(SearchAlgorithm):
     def _rec(self, node, problem, limit):
         label = "root" if node.action is None else node.action
         yield ("rec_def", f"node = {label}, limit = {limit}", "call", node)
-        if dls.is_goal(problem, node.state):
+        if self.mod.is_goal(problem, node.state):
             yield ("rec_goal", "True", None, None)
             yield ("rec_return_sol", "", "found", node)
-            return dls.solution(node)
+            return self.mod.solution(node)
         yield ("rec_goal", "False", None, None)
         if limit == 0:
             yield ("rec_limit", "True", None, None)
@@ -401,7 +414,7 @@ class DLSStepper(SearchAlgorithm):
         yield ("rec_flag_init", "", None, None)
         for action in problem.actions(node.state):
             yield ("rec_for", f"action = '{action}'", None, None)
-            child = dls.child_node(problem, node, action)
+            child = self.mod.child_node(problem, node, action)
             yield ("rec_child", f"depth = {child.depth}", None, None)
             yield ("rec_call", f"limit - 1 = {limit - 1}", None, None)
             result = yield from self._rec(child, problem, limit - 1)
@@ -425,14 +438,30 @@ class DLSStepper(SearchAlgorithm):
         yield ("rec_return_none", "None", "ret", node)
         return None
 
+    def _track(self, ev):
+        if ev[0] == "ids_for" and isinstance(ev[3], int):     # IDS: bắt đầu lần lặp với limit mới
+            self._lim = ev[3]
+
     def compute(self):
         if self._events is None:
             self._events = self._run()
-        ev, self._pending = self._pending or next(self._events), None
-        tag, note, op, node = ev                # luôn là 1 lời gọi recursive_DLS(node, ...)
-        trace, ops, rets = [(tag, note)], ["call"], []
+        trace, ops, rets = [], [], []
+        ev, self._pending = self._pending, None
+        while ev is None:                       # (IDS) các dòng chạy trước lời gọi đệ quy đầu tiên
+            e = next(self._events)
+            self._track(e)
+            if e[2] == "call":
+                ev = e
+            else:
+                trace.append((e[0], e[1]))
+                ops.append(e[2])
+        tag, note, op, node = ev                # 1 lời gọi recursive_DLS(node, ...)
+        lim = self._lim
+        trace.append((tag, note))
+        ops.append("call")
         goal, final, result = None, False, None
         for tag, note, op, data in self._events:
+            self._track((tag, note, op, data))
             if op == "call":                    # lời gọi đệ quy kế tiếp -> thuộc bước sau
                 self._pending = (tag, note, op, data)
                 break
@@ -447,16 +476,180 @@ class DLSStepper(SearchAlgorithm):
                 final, result = True, data
                 break
         st = Step(node, True, [node], goal)
-        st.trace, st.ops, st.rets, st.final, st.result = trace, ops, rets, final, result
+        st.trace, st.ops, st.rets, st.final, st.result, st.lim = trace, ops, rets, final, result, lim
         st.exhaust = final and goal is None
         return st
+
+
+# ##############################################################################
+# IDS chạy từng bước - notebook Buoi8 IDS (ids.py)
+# ##############################################################################
+
+class IDSStepper(DLSStepper):
+    """IDS = gọi lại DLS với limit = 0, 1, 2, ... Mỗi lần lặp mới, bảng Empty (các node đã gọi) được làm mới."""
+    name = "IDS"
+    mod = ids
+    max_depth = 50                              # giống giá trị mặc định IDS(problem, max_depth = 50)
+
+    def __init__(self, machine):
+        super().__init__(machine)
+        self._lim = 0
+
+    def _run(self):
+        problem = self.m.problem
+        for depth in range(self.max_depth + 1):
+            # for depth in range(max_depth + 1):   (lần lặp mới -> làm mới bảng Empty)
+            yield ("ids_for", f"depth = {depth}", "restart" if depth else None, depth)
+            yield ("ids_call", f"DLS(problem, {depth})", None, None)
+            yield ("dls_def", f"limit = {depth}", None, None)
+            node = self.m.root if depth == 0 else self.mod.Node(problem.initial_state)
+            yield ("dls_node", "node = root", None, None)
+            yield ("dls_return", "gọi recursive_DLS(root)", None, None)
+            result = yield from self._rec(node, problem, depth)
+            yield ("dls_return", f"→ {_fmt_result(result)}", None, None)
+            yield ("ids_call", f"result = {_fmt_result(result)}", None, None)
+            if result != "cutoff":
+                yield ("ids_check", "True", None, None)
+                yield ("ids_return", f"depth = {depth}", "end", result)
+                return
+            yield ("ids_check", "False", None, None)
+        yield ("ids_for", "hết vòng lặp", None, None)
+        yield ("ids_return_none", f"max_depth = {self.max_depth}", "end", None)
+
+
+# ##############################################################################
+# GBFS / A* chạy từng bước - notebook Buoi8 GBFS (gbfs.py) / A* (astar.py)
+# ##############################################################################
+
+class GBFSStepper(SearchAlgorithm):
+    """frontier = list các cặp (độ ưu tiên, node) của notebook: insert thêm vào cuối, pop lấy độ ưu tiên nhỏ nhất
+    (bằng nhau thì node vào trước ra trước), node con tốt hơn node cùng state trong frontier thì remove + insert."""
+    name = "GBFS"
+    frontier_kind = "Priority Queue (h nhỏ nhất)"
+    prio_name = "h"
+    check_goal_at_init = False                  # chỉ kiểm tra goal khi lấy node ra
+    replay = True                               # thứ tự remove / insert trong 1 vòng ảnh hưởng vị trí -> chạy lại từng thao tác
+    mod = gbfs
+
+    def __init__(self, machine):
+        super().__init__(machine)
+        self.where = {}                         # id(node) -> (vị trí, phần tử) khi bị pop / remove (để hoàn tác)
+        self._order = None                      # cache: các node theo thứ tự sẽ pop (để vẽ bảng Frontier)
+
+    def priority(self, node):
+        return self.mod.h(self.m.problem, node)            # GBFS: h(n)
+
+    def make_root(self):
+        return self.mod.Node(self.m.problem.initial_state)
+
+    def goal_test(self, state):
+        return self.mod.is_goal(self.m.problem, state)
+
+    def push(self, node):
+        self.mod.insert(self.m.q, node, self.priority(node))     # insert(frontier, child, h(problem, child))
+        self._order = None
+
+    def unpush(self, node):
+        self.m.q.pop()                          # node vừa insert luôn nằm cuối list
+        self._order = None
+
+    @staticmethod
+    def _best(q):
+        best = 0                                # giống hàm pop của notebook
+        for i in range(1, len(q)):
+            if q[i][0] < q[best][0]:
+                best = i
+        return best
+
+    def pop(self):
+        q = self.m.q
+        i = self._best(q)
+        self.where[id(q[i][1])] = (i, q[i])
+        self.mod.pop(q)                         # node = pop(frontier)
+        self._order = None
+
+    def unpop(self, node):
+        i, entry = self.where[id(node)]
+        self.m.q.insert(i, entry)
+        self._order = None
+
+    def remove(self, node):
+        q = self.m.q
+        i = next(i for i, e in enumerate(q) if e[1] is node)
+        self.where[id(node)] = (i, q[i])
+        self.mod.remove(q, node)                # remove(frontier, existing)
+        self._order = None
+
+    def restore(self, node):
+        i, entry = self.where[id(node)]
+        self.m.q.insert(i, entry)
+        self._order = None
+
+    def frontier_slice(self, start, count):
+        if self._order is None:
+            q = self.m.q
+            self._order = [q[i][1] for i in sorted(range(len(q)), key=lambda i: (q[i][0], i))]
+        return self._order[start:start + count]
+
+    def compute(self):
+        """Chạy thử 1 vòng `while` trên bản sao frontier bằng đúng các hàm của notebook."""
+        m, problem, mod = self.m, self.m.problem, self.mod
+        fr = list(m.q)
+        node = mod.pop(fr)                                          # node = pop(frontier)
+        if mod.is_goal(problem, node.state):                        # if is_goal(problem, node.state):
+            st = Step(node, False, [], node)                        #     return solution(node), node.path_cost
+            st.costs = self.priority(node)
+            return st
+
+        def in_explored(state):                                     # (explored lúc này đã có node.state)
+            return state == node.state or state in m.eset
+
+        kids, removed, events, prios = [], [], [], []
+        for action in problem.actions(node.state):
+            child = mod.child_node(problem, node, action)
+            pc = self.priority(child)
+            if not in_explored(child.state) and not mod.in_frontier(fr, child.state):
+                mod.insert(fr, child, pc)
+                kids.append(child)
+                events.append((action, "push"))
+                prios.append((child, pc, None))
+            elif mod.in_frontier(fr, child.state):
+                existing = mod.find(fr, child.state)
+                pe = self.priority(existing)
+                if pc < pe:
+                    mod.remove(fr, existing)
+                    mod.insert(fr, child, pc)
+                    removed.append(existing)
+                    kids.append(child)
+                    events.append((action, "replace"))
+                else:
+                    events.append((action, "worse"))
+                prios.append((child, pc, pe))
+            else:
+                events.append((action, "skip"))
+                prios.append((child, pc, None))
+        st = Step(node, node.state not in m.eset, kids, None, events)
+        st.removed, st.prios, st.costs = removed, prios, self.priority(node)
+        st.exhaust = len(fr) == 0
+        return st
+
+
+class AStarStepper(GBFSStepper):
+    name = "A*"
+    frontier_kind = "Priority Queue (f = g + h nhỏ nhất)"
+    prio_name = "f"
+    mod = astar
+
+    def priority(self, node):
+        return self.mod.f(self.m.problem, node)            # A*: f(n) = g(n) + h(n)
 
 
 # ##############################################################################
 # Danh sách thuật toán: tên -> lớp (thêm thuật toán mới: thêm 1 dòng ở đây)
 # ##############################################################################
 
-ALGORITHMS = {cls.name: cls for cls in (BFSStepper, DFSStepper, UCSStepper, DLSStepper)}
+ALGORITHMS = {cls.name: cls for cls in (BFSStepper, DFSStepper, UCSStepper, DLSStepper, IDSStepper,
+                                         GBFSStepper, AStarStepper)}
 
 
 # ##############################################################################
@@ -465,7 +658,8 @@ ALGORITHMS = {cls.name: cls for cls in (BFSStepper, DFSStepper, UCSStepper, DLSS
 
 # tag dòng code -> thao tác lên frontier / explored khi chạy từng dòng
 _TAG_OP = {"pop": "pop", "explored_add": "add", "push_child": "push",
-           "return_child": "found", "return_pop": "found"}
+           "return_child": "found", "return_pop": "found",
+           "remove_old": "remove", "replace_child": "push"}         # GBFS / A*: thay node cũ trong frontier
 
 
 class SearchMachine:
@@ -688,6 +882,21 @@ class SearchMachine:
                 self.strategy.unpush(st.popped)
                 self._unexplore(st.popped)
                 self.current = self.history[self.cursor - 1].popped if self.cursor > 0 else None
+        elif op == "remove":                  # GBFS / A*: remove(frontier, existing)
+            j = sum(1 for o in ops[:i] if o == "remove")
+            old = st.removed[j]
+            if not undo:
+                self.strategy.remove(old)
+                self.fcount[old.state] -= 1
+            else:
+                self.strategy.restore(old)
+                self.fcount[old.state] += 1
+        elif op == "restart":                 # IDS: lần lặp mới -> bảng Empty (các node đã gọi) làm mới
+            if not undo:
+                st.saved = (self.explored, self.enodes, self.eset)
+                self.explored, self.enodes, self.eset = [], [], set()
+            else:
+                self.explored, self.enodes, self.eset = st.saved
         elif op == "ret":                     # DLS: return -> lời gọi trên đỉnh ngăn xếp kết thúc
             j = sum(1 for o in ops[:i] if o == "ret")
             if not undo:
@@ -814,7 +1023,37 @@ def code_lines(algo, game, initial, goal, limit=None):
             ("", None),
             ("    return None, None", "return_none"),
         ]
-    elif algo == "DLS":         # notebook Buoi7 - cell 5, 6
+    elif algo in ("GBFS", "A*"):   # notebook Buoi8 GBFS / A* - cell 11
+        g = algo == "GBFS"
+        pr = "h" if g else "f"
+        body = [
+            ("# hàm thuật toán Greedy Best First Search" if g else "# hàm thuật toán A*", None),
+            ("def GBFS(problem):" if g else "def A_star(problem):", "def"),
+            ("    node = Node(problem.initial_state)", "init_node"),
+            ("    frontier = PriorityQueue()  # sắp xếp theo " + ("h(n)" if g else "f(n) = g(n) + h(n)"), "frontier_init"),
+            (f"    insert(frontier, node, {pr}(problem, node))", "push_root"),
+            ("    explored = set()", "explored_init"),
+            ("", None),
+            ("    while not is_empty(frontier):", "while"),
+            (f"        node = pop(frontier)  # {pr}(n) nhỏ nhất", "pop"),
+            ("        if is_goal(problem, node.state):", "goal_pop"),
+            ("            return solution(node), node.path_cost", "return_pop"),
+            ("", None),
+            ("        explored.add(node.state)", "explored_add"),
+            ("        for action in problem.actions(node.state):", "for"),
+            ("            child = child_node(problem, node, action)", "child"),
+            ("            if child.state not in explored and \\", "if_new"),
+            ("               not in_frontier(frontier, child.state):", "if_new"),
+            (f"                insert(frontier, child, {pr}(problem, child))", "push_child"),
+            ("            elif in_frontier(frontier, child.state):", "elif_in"),
+            ("                existing = find(frontier, child.state)", "find_old"),
+            (f"                if {pr}(problem, child) < {pr}(problem, existing):", "if_better"),
+            ("                    remove(frontier, existing)", "remove_old"),
+            (f"                    insert(frontier, child, {pr}(problem, child))", "replace_child"),
+            ("", None),
+            ("    return None, None", "return_none"),
+        ]
+    elif algo in ("DLS", "IDS"):   # notebook Buoi7 - cell 5, 6 (IDS: Buoi8 - cell 5, 6, 7)
         body = [
             ("# hàm đệ quy tìm kiếm giới hạn độ sâu", None),
             ("def recursive_DLS(node, problem, limit):", "rec_def"),
@@ -841,6 +1080,19 @@ def code_lines(algo, game, initial, goal, limit=None):
             ("    node = Node(problem.initial_state)", "dls_node"),
             ("    return recursive_DLS(node, problem, limit)", "dls_return"),
         ]
+        if algo == "IDS":
+            body += [
+                ("", None),
+                ("# hàm thuật toán IDS (Iterative Deepening Search)", None),
+                ("# tăng dần giới hạn độ sâu, mỗi lần gọi lại DLS", None),
+                ("def IDS(problem, max_depth = 50):", "ids_def"),
+                ("    for depth in range(max_depth + 1):", "ids_for"),
+                ("        result = DLS(problem, depth)", "ids_call"),
+                ('        if result != "cutoff":', "ids_check"),
+                ("            # tìm được lời giải, hoặc None nghĩa là chắc chắn không có lời giải", None),
+                ("            return result, depth", "ids_return"),
+                ("    return None, max_depth", "ids_return_none"),
+            ]
     else:                       # notebook Buoi5 - cell 9
         body = [
             ("def DFS(problem):", "def"),
@@ -875,8 +1127,14 @@ def code_lines(algo, game, initial, goal, limit=None):
                       ('    if action in ("Up", "Down"):', "setup_cost"),
                       ("        return 1", "setup_cost"),
                       ("    return 2", "setup_cost")]
-        setup.append(("problem = Problem(initial, goal, actions_puzzle, result_puzzle"
-                      + (", step_cost_puzzle)" if ucs_ else ")"), "setup_problem"))
+        if algo in ("GBFS", "A*"):   # Buoi8 - cell 12: step_cost_puzzle + heuristic_puzzle
+            setup += [("# step_cost_puzzle: Up/Down tốn 1, Left/Right tốn 2", "setup_cost"),
+                      ("# heuristic_puzzle: tổng khoảng cách Manhattan tới goal", "setup_cost"),
+                      ("problem = Problem(initial, goal, actions_puzzle, result_puzzle,", "setup_problem"),
+                      ("                  step_cost_puzzle, heuristic_puzzle)", "setup_problem")]
+        else:
+            setup.append(("problem = Problem(initial, goal, actions_puzzle, result_puzzle"
+                          + (", step_cost_puzzle)" if ucs_ else ")"), "setup_problem"))
     else:                       # cell chạy thử vacuum robot
         setup = [("# -------------- vacuum robot ---------------", None),
                  (f"initial = {_q(initial)}", "setup_init"),
@@ -886,10 +1144,20 @@ def code_lines(algo, game, initial, goal, limit=None):
                       ('    if action == "Suck":', "setup_cost"),
                       ("        return 1", "setup_cost"),
                       ("    return 2", "setup_cost")]
-        setup.append(("problem = Problem(initial, goal, actions_vacuum, result_vacuum"
-                      + (", step_cost_vacuum)" if ucs_ else ")"), "setup_problem"))
+        if algo in ("GBFS", "A*"):   # Buoi8 - cell 14: step_cost_vacuum + heuristic_vacuum
+            setup += [("# step_cost_vacuum: Suck tốn 1, Left/Right tốn 2", "setup_cost"),
+                      ("# heuristic_vacuum: số phòng còn bẩn", "setup_cost"),
+                      ("problem = Problem(initial, goal, actions_vacuum, result_vacuum,", "setup_problem"),
+                      ("                  step_cost_vacuum, heuristic_vacuum)", "setup_problem")]
+        else:
+            setup.append(("problem = Problem(initial, goal, actions_vacuum, result_vacuum"
+                          + (", step_cost_vacuum)" if ucs_ else ")"), "setup_problem"))
     if algo == "DLS":           # Buoi7 - cell 8, 10: result = DLS(problem, limit)
         setup += [(f"limit = {limit}", "setup_limit"), ("result = DLS(problem, limit)", "call")]
+    elif algo == "IDS":         # Buoi8 IDS - cell 9, 11
+        setup.append(("path, depth = IDS(problem)", "call"))
+    elif algo in ("GBFS", "A*"):
+        setup.append((f"path, cost = {'GBFS' if algo == 'GBFS' else 'A_star'}(problem)", "call"))
     else:
         setup.append(((f"path, cost = {algo}(problem)" if ucs_ else f"path = {algo}(problem)"), "call"))
     return body + [("", None)] + setup
@@ -905,10 +1173,15 @@ def init_trace(algo, root_is_goal, limit=None):
         return [("setup_init", ""), ("setup_goal", ""), ("setup_problem", ""), ("setup_limit", f"limit = {limit}"),
                 ("call", ""), ("dls_def", f"limit = {limit}"), ("dls_node", "node = root"),
                 ("dls_return", "gọi recursive_DLS(root)")]
+    if algo == "IDS":       # IDS: gọi IDS(problem); các lần gọi DLS chạy trong từng bước
+        return [("setup_init", ""), ("setup_goal", ""), ("setup_problem", ""), ("call", ""),
+                ("ids_def", "max_depth = 50")]
     t = [("setup_init", ""), ("setup_goal", "")]
-    if algo == "UCS":
+    if algo in ("UCS", "GBFS", "A*"):
         t.append(("setup_cost", ""))
     t += [("setup_problem", ""), ("call", ""), ("def", ""), ("init_node", "node = root")]
+    if algo in ("GBFS", "A*"):  # kiểm tra goal khi lấy node ra
+        return t + [("frontier_init", ""), ("push_root", "insert root"), ("explored_init", "")]
     if algo == "UCS":       # UCS không kiểm tra goal ở root, mà kiểm tra khi lấy node ra
         return t + [("frontier_init", ""), ("push_root", "push root"), ("best_init", "root: 0"),
                     ("explored_init", "")]
@@ -922,6 +1195,8 @@ def init_trace(algo, root_is_goal, limit=None):
 def step_trace(algo, step, exhausted_after):
     """Các dòng code đã chạy trong 1 vòng `while` (step), kèm giá trị hiện bên cạnh dòng."""
     t = [("while", "True"), ("pop", f"node = {_node_label(step.popped)}")]
+    if algo in ("GBFS", "A*"):
+        return _best_first_trace(algo, step, exhausted_after, t)
     if algo == "UCS":
         t[1] = ("pop", f"node = {_node_label(step.popped)} · g={step.popped.path_cost}")
         if step.stale:
@@ -975,8 +1250,10 @@ def explain(algo, trace, i):
         if tg == "for":
             action = nt.split("=", 1)[-1].strip()
             break
-    if algo == "DLS":
+    if algo in ("DLS", "IDS"):
         return _explain_dls(tag, note, action)
+    if algo in ("GBFS", "A*"):
+        return _explain_best_first(algo, tag, note, action)
     fr = {"BFS": "Queue", "DFS": "Stack"}.get(algo, "Priority Queue")
     if tag == "while":
         return (f"{fr} chưa rỗng → vào vòng lặp." if note == "True"
@@ -1064,8 +1341,101 @@ def _explain_dls(tag, note, action):
                 else "Đã xét hết con, không nhánh nào bị cutoff.")
     if tag == "rec_return_none":
         return "Trả về None: nhánh này chắc chắn không có lời giải; lời gọi này rời ngăn xếp."
+    if tag == "dls_def":
+        return f"Gọi DLS với {note}."
+    if tag == "dls_node":
+        return "Tạo node gốc (root) từ trạng thái đầu."
     if tag == "dls_return":
+        if note.startswith("gọi"):
+            return "Bắt đầu tìm kiếm đệ quy từ root."
         if "cutoff" in note:
             return 'DLS trả về "cutoff": không tìm thấy goal trong giới hạn độ sâu → thử limit lớn hơn.'
         return "DLS trả về None: không có lời giải (dù không bị giới hạn độ sâu)."
+    if tag == "ids_def":
+        return "Gọi IDS: tăng dần giới hạn độ sâu từ 0."
+    if tag == "ids_for":
+        if note.startswith("depth"):
+            return f"Lần lặp mới với {note}: chạy lại DLS từ đầu (bảng Empty làm mới)."
+        return "Đã thử hết max_depth."
+    if tag == "ids_call":
+        if note.startswith("result"):
+            return f"DLS đã chạy xong: {note}."
+        return f"Gọi {note}."
+    if tag == "ids_check":
+        return ('Kết quả không phải "cutoff" → dừng lặp.' if note == "True"
+                else 'Kết quả là "cutoff" → tăng giới hạn độ sâu thêm 1.')
+    if tag == "ids_return":
+        return f"Trả về kết quả và độ sâu ({note})."
+    if tag == "ids_return_none":
+        return "Không tìm thấy lời giải trong max_depth."
+    return ""
+
+
+def _best_first_trace(algo, step, exhausted_after, t):
+    """Các dòng của GBFS() / A_star() chạy trong 1 vòng `while`."""
+    pr = "h" if algo == "GBFS" else "f"
+    t[1] = ("pop", f"node = {_node_label(step.popped)} · {pr}={step.costs}")
+    if step.goal is not None:
+        return t + [("goal_pop", "True"), ("return_pop", f"cost = {step.goal.path_cost}")]
+    t += [("goal_pop", "False"), ("explored_add", "")]
+    for (action, outcome), (child, pc, pe) in zip(step.events, step.prios):
+        if algo == "GBFS":
+            note = f"h={pc}"
+        else:
+            note = f"g={child.path_cost} h={pc - child.path_cost} f={pc}"
+        t += [("for", f"action = '{action}'"), ("child", note)]
+        if outcome == "push":
+            t += [("if_new", "True"), ("push_child", f"{pr}={pc}")]
+            continue
+        t.append(("if_new", "False"))
+        if outcome in ("replace", "worse"):
+            t += [("elif_in", "True"), ("find_old", f"existing: {pr}={pe}")]
+            if outcome == "replace":
+                t += [("if_better", f"True · {pc} < {pe}"), ("remove_old", ""), ("replace_child", f"{pr}={pc}")]
+            else:
+                t.append(("if_better", f"False · {pc} ≥ {pe}"))
+        else:
+            t.append(("elif_in", "False"))
+    if exhausted_after:
+        t += [("while", "False"), ("return_none", "")]
+    return t
+
+
+def _explain_best_first(algo, tag, note, action):
+    """Giải thích các dòng của GBFS() / A_star() (notebook Buoi8)."""
+    pr = "h(n)" if algo == "GBFS" else "f(n) = g(n) + h(n)"
+    if tag == "while":
+        return "Frontier chưa rỗng → vào vòng lặp." if note == "True" else "Frontier rỗng → thoát vòng lặp."
+    if tag == "pop":
+        return f"Lấy node có {pr} nhỏ nhất ra khỏi Frontier ({note.rsplit('·', 1)[-1].strip()})."
+    if tag == "goal_pop":
+        return "Node này là goal!" if note == "True" else "Node này chưa phải goal."
+    if tag == "return_pop":
+        return f"Trả về đường đi và chi phí ({note}) → dừng."
+    if tag == "explored_add":
+        return "Đánh dấu node đã thăm: thêm vào Empty (explored)."
+    if tag == "for":
+        return f"Xét hành động {action}."
+    if tag == "child":
+        return f"Sinh node con bằng hành động {action}: {note}."
+    if tag == "if_new":
+        return ("Node con chưa thăm và chưa có trong Frontier." if note == "True"
+                else "Node con đã thăm hoặc đã có trong Frontier → xét tiếp elif.")
+    if tag == "push_child":
+        return f"Thêm node con ({action}) vào Frontier với {note}."
+    if tag == "elif_in":
+        return ("Node con đã có trong Frontier → so sánh với node cũ." if note == "True"
+                else "Node con đã thăm → bỏ qua.")
+    if tag == "find_old":
+        return f"Tìm node cũ cùng trạng thái trong Frontier ({note})."
+    if tag == "if_better":
+        if note.startswith("True"):
+            return f"Node con tốt hơn node cũ ({note.split('·', 1)[1].strip()}) → thay thế."
+        return f"Node con không tốt hơn node cũ ({note.split('·', 1)[1].strip()}) → bỏ qua."
+    if tag == "remove_old":
+        return "Xóa node cũ khỏi Frontier."
+    if tag == "replace_child":
+        return f"Thêm node con ({action}) vào Frontier thay cho node cũ, {note}."
+    if tag == "return_none":
+        return "Không còn node nào để xét → không có lời giải."
     return ""

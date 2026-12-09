@@ -1,6 +1,6 @@
-# Search Visualizer — BFS, DFS, UCS & DLS trên 8-Puzzle và Vacuum Robot
+# Search Visualizer — BFS, DFS, UCS, DLS, IDS, GBFS & A* trên 8-Puzzle và Vacuum Robot
 
-Ứng dụng **Python + Pygame** minh họa từng bước bốn thuật toán tìm kiếm **BFS**, **DFS**, **UCS** (Uniform Cost Search) và **DLS** (Depth-Limited Search) trên hai bài toán **8-Puzzle** và **Vacuum Robot**. Mỗi lần bấm *Next*, thuật toán chạy đúng **một dòng code**: bảng **Code** highlight dòng đó, các bảng Node, Frontier (Queue/Stack), Empty cập nhật ngay theo dòng vừa chạy (`dequeue`, `explored.add`, `enqueue`…). Nút *Node tiếp* chạy hết cả vòng lặp để xét xong một node. Khi tìm thấy goal, bảng **Đường đi** hiện toàn bộ đường đi từ đầu đến goal.
+Ứng dụng **Python + Pygame** minh họa từng bước bảy thuật toán tìm kiếm **BFS**, **DFS**, **UCS** (Uniform Cost Search), **DLS** (Depth-Limited Search), **IDS** (Iterative Deepening Search), **GBFS** (Greedy Best-First Search) và **A\*** trên hai bài toán **8-Puzzle** và **Vacuum Robot**. Mỗi lần bấm *Next*, thuật toán chạy đúng **một dòng code**: bảng **Code** highlight dòng đó, các bảng Node, Frontier (Queue/Stack), Empty cập nhật ngay theo dòng vừa chạy (`dequeue`, `explored.add`, `enqueue`…). Nút *Node tiếp* chạy hết cả vòng lặp để xét xong một node. Khi tìm thấy goal, bảng **Đường đi** hiện toàn bộ đường đi từ đầu đến goal.
 
 > **Sinh viên:** Mai Quốc Bảo · **MSSV:** 24110080 · HCM-UTE
 
@@ -8,7 +8,7 @@
 
 ## Tính năng
 
-- **Chọn trò chơi và thuật toán** bằng dropdown: 8-Puzzle / Vacuum Robot, BFS / DFS / UCS / DLS. Với DLS, chỉnh giới hạn độ sâu `limit` bằng nút `−` / `+` ở góc trên phải (hoặc phím `-` / `+`).
+- **Chọn trò chơi và thuật toán** bằng dropdown: 8-Puzzle / Vacuum Robot, BFS / DFS / UCS / DLS / IDS / GBFS / A*. Với DLS, chỉnh giới hạn độ sâu `limit` bằng nút `−` / `+` ở góc trên phải (hoặc phím `-` / `+`).
 - **Điều khiển từng bước**:
   - `Next` / `Prev`: chạy tới / lùi lại **1 dòng code**.
   - `Node tiếp`: chạy hết vòng lặp hiện tại (xét xong 1 node), highlight lướt qua các dòng còn lại.
@@ -81,14 +81,19 @@ python visualizer.py
 
 Logic bám theo hai notebook bài tập (`Problem`, `Node`, `child_node`, `solution`), chỉ khác là thuật toán được tách thành từng dòng để có thể bấm *Next* / *Prev* (mỗi dòng có thể hoàn tác).
 
-| | BFS | DFS | UCS | DLS |
-|---|---|---|---|---|
-| Frontier | Queue (FIFO) | Stack (LIFO) | Priority Queue theo g(n) | Ngăn xếp đệ quy (đường đi root → node đang xét) |
-| Kiểm tra goal | Khi **sinh node con** | Khi **lấy node ra** | Khi **lấy node ra** | Khi **gọi đệ quy** `recursive_DLS(node, ...)` |
-| Bỏ qua node con | Đã ở Empty hoặc đã nằm trong Frontier | Chỉ cần đã ở Empty | Đã ở Empty, hoặc không rẻ hơn `best_cost` đã biết (đường rẻ hơn được `push` thêm; bản cũ khi lấy ra gặp `if node.state in explored: continue`) | Không có explored (tìm kiếm cây); `limit == 0` thì trả về `"cutoff"` |
-| Đường đi | Ít bước nhất | Có thể rất dài, không tối ưu | **Chi phí thấp nhất** | Đường đi trong giới hạn độ sâu, hoặc `"cutoff"` / `None` |
+| | BFS | DFS | UCS | DLS | IDS | GBFS | A* |
+|---|---|---|---|---|---|---|---|
+| Frontier | Queue (FIFO) | Stack (LIFO) | Priority Queue theo g(n) | Ngăn xếp đệ quy (đường đi root → node đang xét) | Ngăn xếp đệ quy, chạy lại DLS với limit = 0, 1, 2… | Priority Queue theo h(n) | Priority Queue theo f(n) = g(n) + h(n) |
+| Kiểm tra goal | Khi **sinh node con** | Khi **lấy node ra** | Khi **lấy node ra** | Khi **gọi đệ quy** `recursive_DLS(node, ...)` | Khi **gọi đệ quy** | Khi **lấy node ra** | Khi **lấy node ra** |
+| Bỏ qua node con | Đã ở Empty hoặc đã nằm trong Frontier | Chỉ cần đã ở Empty | Đã ở Empty, hoặc không rẻ hơn `best_cost` đã biết (đường rẻ hơn được `push` thêm; bản cũ khi lấy ra gặp `if node.state in explored: continue`) | Không có explored (tìm kiếm cây); `limit == 0` thì trả về `"cutoff"` | Không có explored (mỗi lần lặp làm mới bảng Empty) | Đã ở Empty; đã trong Frontier mà h nhỏ hơn thì `remove` node cũ + `insert` node mới | Như GBFS nhưng so sánh f |
+| Đường đi | Ít bước nhất | Có thể rất dài, không tối ưu | **Chi phí thấp nhất** | Đường đi trong giới hạn độ sâu, hoặc `"cutoff"` / `None` | Ít bước nhất (độ sâu nhỏ nhất) | Nhanh nhưng không đảm bảo tối ưu | **Chi phí thấp nhất** (h là heuristic chấp nhận được) |
 
-### Chi phí hành động (dùng cho UCS)
+### Heuristic h(n) (dùng cho GBFS, A*)
+
+- **8-Puzzle**: tổng khoảng cách Manhattan của các ô tới vị trí trong goal (`heuristic_puzzle`, notebook Buoi8). App cho đổi goal nên h được tính theo goal đang chọn (`problems.py`); với goal mặc định dùng đúng hàm của notebook.
+- **Vacuum Robot**: số phòng còn bẩn (`heuristic_vacuum`).
+
+### Chi phí hành động (dùng cho UCS, GBFS, A*)
 
 - **8-Puzzle**: `Up` / `Down` tốn **1**, `Left` / `Right` tốn **2** (`step_cost_puzzle`, notebook Buoi6, trong `ucs.py`).
 - **Vacuum Robot**: `Suck` tốn **1**, `Left` / `Right` tốn **2** (`step_cost_vacuum`, notebook Buoi6, trong `ucs.py`).
@@ -106,7 +111,10 @@ Ví dụ với 8-Puzzle `((1,2,3),(4,0,6),(7,5,8))` → `((1,2,3),(4,5,6),(7,8,0
 ├── dfs.py          # notebook Buoi5 chép đủ mọi cell: Problem, Node, Stack, push, pop, DFS(), ...        (chạy thử: python dfs.py)
 ├── ucs.py          # notebook Buoi6 chép đủ mọi cell: PriorityQueue (heapq), push, pop, UCS(), step_cost  (chạy thử: python ucs.py)
 ├── dls.py          # notebook Buoi7 chép đủ mọi cell: recursive_DLS() đệ quy, DLS(problem, limit)       (chạy thử: python dls.py)
-├── stepper.py      # BFS / DFS / UCS / DLS chạy từng bước (BFSStepper, DFSStepper, UCSStepper, DLSStepper, SearchMachine) + highlight dòng code
+├── ids.py          # notebook Buoi8 IDS chép đủ mọi cell: IDS(problem, max_depth) gọi lại DLS           (chạy thử: python ids.py)
+├── gbfs.py         # notebook Buoi8 GBFS chép đủ mọi cell: PriorityQueue, insert, find, remove, GBFS()  (chạy thử: python gbfs.py)
+├── astar.py        # notebook Buoi8 A* chép đủ mọi cell: f = g + h, A_star(), heuristic Manhattan     (chạy thử: python astar.py)
+├── stepper.py      # 7 thuật toán chạy từng bước (BFSStepper … AStarStepper, SearchMachine) + highlight dòng code
 ├── scaling.py      # vẽ sắc nét ở độ phân giải thật của cửa sổ (HiDPI): Surface + hàm vẽ theo toạ độ logic, Viewport
 ├── problems.py     # khởi tạo bài toán cho app: trạng thái mặc định, tạo Problem, xáo trộn, kiểm tra giải được
 ├── ute_logo.png    # logo trường
