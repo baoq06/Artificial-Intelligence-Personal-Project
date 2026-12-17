@@ -1,5 +1,5 @@
 """Thể hiện thuật toán trong app: chạy BFS / DFS / UCS / DLS / IDS / GBFS / A* / RBFS / Hill Climbing /
-Simulated Annealing TỪNG BƯỚC và highlight dòng code.
+Simulated Annealing / Local Beam Search / AND-OR Search TỪNG BƯỚC và highlight dòng code.
 
   BFSStepper / DFSStepper / UCSStepper
         mỗi lần compute() = đúng 1 vòng `while` của BFS() (bfs.py) / DFS() (dfs.py) / UCS() (ucs.py),
@@ -12,6 +12,11 @@ Simulated Annealing TỪNG BƯỚC và highlight dòng code.
   HillClimbingStepper / SimulatedAnnealingStepper
         tìm kiếm cục bộ: mỗi lần compute() = đúng 1 vòng `while` của HILL_CLIMBING() (hill_climbing.py) /
         SIMULATED_ANNEALING() (simulated_annealing.py); Frontier = các successor của current
+  LocalBeamStepper
+        mỗi lần compute() = đúng 1 vòng `for iteration` của LOCAL_BEAM_SEARCH() (local_beam_search.py);
+        Frontier = k trạng thái hiện tại (beam), Empty = all_successors đã sắp xếp
+  AndOrStepper
+        chạy OR_SEARCH / AND_SEARCH (and_or_search.py) từng dòng; mỗi lần compute() = đúng 1 lời gọi OR_SEARCH
   GBFSStepper / AStarStepper
         mỗi lần compute() = đúng 1 vòng `while` của GBFS() (gbfs.py) / A_star() (astar.py), dùng chính
         PriorityQueue / insert / pop / find / in_frontier / remove của notebook
@@ -26,6 +31,7 @@ import random
 import time
 from collections import Counter
 
+import and_or_search
 import astar
 import bfs
 import dfs
@@ -33,6 +39,7 @@ import dls
 import gbfs
 import hill_climbing
 import ids
+import local_beam_search
 import rbfs
 import simulated_annealing
 import ucs
@@ -910,12 +917,210 @@ class SimulatedAnnealingStepper(LocalSearchStepper):
 
 
 # ##############################################################################
+# Local Beam Search - notebook Buoi11 (local_beam_search.py)
+# ##############################################################################
+
+class LocalBeamStepper(LocalSearchStepper):
+    """Bắt đầu từ k trạng thái NGẪU NHIÊN (problem.random_state, seed 24110080 như notebook), không dùng trạng thái
+    đầu của bảng nhập. m.q = k trạng thái hiện tại (beam), bảng Empty = all_successors đã sắp xếp theo VALUE."""
+    name = "LBS"
+    frontier_kind = "Beam (k trạng thái)"
+    mod = local_beam_search
+    seed = 24110080
+    max_iterations = 1000
+
+    def __init__(self, machine):
+        super().__init__(machine)
+        self.parent = {}                        # parent: trạng thái -> trạng thái cha (để in đường đi)
+        self.nodes = {}                         # trạng thái -> node (đường đi = chuỗi node cha)
+
+    def _node(self, state, parent_state):
+        node = self.nodes.get(state)
+        if node is None:
+            pn = self.nodes.get(parent_state) if parent_state is not None else None
+            act = None
+            if pn is not None:
+                problem = self.m.problem
+                act = next((a for a in problem.actions(parent_state) if problem.result(parent_state, a) == state), None)
+            node = self.nodes[state] = StateNode(state, pn, act)
+        return node
+
+    def after_init(self):
+        m = self.m
+        # states = [problem.random_state() for _ in range(k)]   (random.seed(24110080) như notebook;
+        # dùng tạm random toàn cục rồi trả lại trạng thái cũ để không ảnh hưởng phần khác của app)
+        saved = random.getstate()
+        random.seed(self.seed)
+        states = [m.problem.random_state() for _ in range(m.limit)]
+        random.setstate(saved)
+        for st in states:                       # parent = {s: None for s in states}
+            self.parent[st] = None
+        m.q = [self._node(st, None) for st in states]
+        m.current = m.q[0]
+
+    def frontier_slice(self, start, count):
+        return self.m.q[start:start + count]
+
+    def compute(self):
+        m, problem, mod = self.m, self.m.problem, self.mod
+        it = len(m.history)                                     # for iteration in range(max_iterations)
+        st = Step(m.current, False, [], None)
+        if it >= self.max_iterations:
+            st.trace, st.ops = [("lbs_return_none2", "hết max_iterations")], ["end"]
+            st.final, st.exhaust, st.result = True, True, None
+            return st
+        states = [n.state for n in m.q]
+        values = [problem.value(x) for x in states]
+        st.costs = values
+        trace = [("lbs_for", f"iteration = {it}"), ("lbs_print", f"VALUE = {values}"),
+                 ("lbs_for_s", f"{len(states)} trạng thái")]
+        ops = [None, None, None]
+        goal_s = next((x for x in states if mod.is_goal(problem, x)), None)
+        if goal_s is not None:                                  # return s, trace(parent, s)
+            trace += [("lbs_goal", "True"), ("lbs_return", f"VALUE = {problem.value(goal_s)}")]
+            ops += [None, "found"]
+            st.goal = self.nodes[goal_s]
+            st.final, st.result = True, "goal"
+            st.trace, st.ops = trace, ops
+            return st
+        trace.append(("lbs_goal", "False"))
+        ops.append(None)
+
+        all_successors, total, new_parent = [], 0, 0
+        for x in states:
+            for child in mod.successors(problem, x):
+                total += 1
+                if child not in all_successors:
+                    all_successors.append(child)
+                    if child not in self.parent:
+                        self.parent[child] = x
+                        new_parent += 1
+                        self._node(child, x)
+        trace += [("lbs_all_init", ""), ("lbs_for_s2", f"{len(states)} trạng thái"),
+                  ("lbs_for_child", f"{total} successor"), ("lbs_if_new", f"{len(all_successors)} khác nhau"),
+                  ("lbs_append", ""), ("lbs_if_parent", f"{new_parent} chưa có cha"), ("lbs_set_parent", "")]
+        ops += [None] * 7
+        if len(all_successors) == 0:
+            trace += [("lbs_if_empty", "True"), ("lbs_return_none", "")]
+            ops += [None, "end"]
+            st.final, st.exhaust, st.result = True, True, None
+            st.trace, st.ops = trace, ops
+            return st
+        trace.append(("lbs_if_empty", "False"))
+        ops.append(None)
+        all_successors.sort(key=problem.value, reverse=True)    # sắp xếp theo VALUE giảm dần
+        k = m.limit
+        st.kids = [self.nodes[x] for x in all_successors]       # bảng Empty: all_successors đã sắp xếp
+        st.rets = st.kids[:k]                                   # states = all_successors[:k]
+        trace += [("lbs_sort", "VALUE: " + ", ".join(str(problem.value(x)) for x in all_successors[:12])
+                   + (" …" if len(all_successors) > 12 else "")),
+                  ("lbs_select", f"states = {min(k, len(all_successors))} trạng thái tốt nhất")]
+        ops += ["cands", "beam"]
+        st.trace, st.ops = trace, ops
+        return st
+
+
+# ##############################################################################
+# AND-OR Search - notebook Buoi11 (and_or_search.py)
+# ##############################################################################
+
+def fmt_vac(state):
+    """format_state của notebook: (Room A, A: Dirty, B: Clean)."""
+    return and_or_search.format_state(state)
+
+
+class AndOrStepper(DLSStepper):
+    """Mỗi bước = 1 lời gọi OR_SEARCH(problem, state, path). Bảng Frontier = ngăn xếp các lời gọi OR_SEARCH
+    đang chạy, bảng Empty = các trạng thái đã gọi OR_SEARCH. Kết quả = kế hoạch có điều kiện (cây if).
+    Chỉ dùng cho Vacuum (results trả về danh sách kết quả); m.limit = "erratic" hoặc "slide" chọn hàm results."""
+    name = "AO"
+    frontier_kind = "Ngăn xếp OR_SEARCH"
+    mod = and_or_search
+
+    def __init__(self, machine):
+        super().__init__(machine)
+        m = machine
+        results = (self.mod.results_slide_vacuum if m.limit == "slide" else self.mod.results_erratic_vacuum)
+        # Problem của notebook: Problem(initial, goal, actions_vacuum, results_...)
+        self.p = self.mod.Problem(m.problem.initial_state, m.problem.goal_condition, m.problem.actions, results)
+        st0 = m.problem.initial_state
+        self.ok = isinstance(st0[0], str)       # chỉ Vacuum: state = ("A", (...))
+
+    def make_root(self):
+        return StateNode(self.m.problem.initial_state)
+
+    def goal_test(self, state):
+        return self.mod.is_goal(self.p, state)
+
+    def has_next(self):
+        return self.ok and super().has_next()
+
+    def _run(self):
+        plan = yield from self._or(self.m.root, [])
+        yield ("ao_call", f"→ {'kế hoạch' if plan is not None else 'None'}", "end", plan)
+
+    def _or(self, node, path):
+        p, mod, state = self.p, self.mod, node.state
+        yield ("or_def", f"{fmt_vac(state)}, path: {len(path)}", "call", node)
+        if mod.is_goal(p, state):                               # S2
+            yield ("or_goal", "True", None, None)
+            yield ("or_return_goal", "[]", "ret", node)
+            return []
+        yield ("or_goal", "False", None, None)
+        if state in path:                                       # vòng lặp -> thất bại
+            yield ("or_in_path", "True", None, None)
+            yield ("or_return_loop", "None", "ret", node)
+            return None
+        yield ("or_in_path", "False", None, None)
+        for action in p.actions(state):                         # S3
+            yield ("or_for", f"action = '{action}'", None, None)
+            outs = p.results(state, action)                     # S4
+            yield ("or_and_call", f"results: {len(outs)} trạng thái", None, None)
+            plan = yield from self._and(outs, [state] + path, node, action)
+            yield ("or_and_call", f"plan = {'None' if plan is None else 'có kế hoạch'}", None, None)
+            if plan is not None:                                # S6
+                yield ("or_if_plan", "True", None, None)
+                yield ("or_return_plan", f"[{action}, …]", "ret", node)
+                return [action, plan]
+            yield ("or_if_plan", "False", None, None)           # S7
+        yield ("or_return_none", "None", "ret", node)           # S8
+        return None
+
+    def _and(self, states, path, parent, action):
+        yield ("and_def", f"{len(states)} kết quả", None, None)
+        plans = {}
+        yield ("and_plans_init", "", None, None)
+        for st in states:                                       # S5
+            yield ("and_for", f"s = {fmt_vac(st)}", None, None)
+            child = StateNode(st, parent, action)
+            plan = yield from self._or(child, path)
+            yield ("and_or_call", f"plan = {'None' if plan is None else 'có kế hoạch'}", None, None)
+            if plan is None:
+                yield ("and_if_none", "True", None, None)
+                yield ("and_return_none", "None", None, None)
+                return None
+            yield ("and_if_none", "False", None, None)
+            plans[st] = plan
+            yield ("and_set", "", None, None)
+        yield ("and_return", f"{len(plans)} nhánh", None, None)
+        return plans
+
+    def compute(self):
+        st = super().compute()
+        if st.final and st.result is not None:  # AND_OR_SEARCH trả về kế hoạch -> "tìm thấy"
+            st.goal = self.m.root
+            st.exhaust = False
+            st.ops[-1] = "found"
+        return st
+
+
+# ##############################################################################
 # Danh sách thuật toán: tên -> lớp (thêm thuật toán mới: thêm 1 dòng ở đây)
 # ##############################################################################
 
 ALGORITHMS = {cls.name: cls for cls in (BFSStepper, DFSStepper, UCSStepper, DLSStepper, IDSStepper,
                                          GBFSStepper, AStarStepper, RBFSStepper, HillClimbingStepper,
-                                         SimulatedAnnealingStepper)}
+                                         SimulatedAnnealingStepper, LocalBeamStepper, AndOrStepper)}
 
 
 # ##############################################################################
@@ -1008,7 +1213,7 @@ class SearchMachine:
         st, i = self.active_pos()
         if st is None or not st.added:
             return False
-        return any(o in ("add", "call", "path") for o in self.ops_of(st)[:i + 1])
+        return any(o in ("add", "call", "path", "cands") for o in self.ops_of(st)[:i + 1])
 
     def trace_of(self, st):
         if st.trace is None:
@@ -1172,6 +1377,20 @@ class SearchMachine:
                 self._explore(st.rets[0])
             else:
                 self._unexplore(st.rets[0])
+        elif op == "cands":                   # Local Beam: bảng Empty = all_successors đã sắp xếp
+            if not undo:
+                st.saved = (self.explored, self.enodes, self.eset)
+                order = list(reversed(st.kids))         # explored_slice hiện mới nhất trước -> VALUE lớn trước
+                self.explored, self.enodes, self.eset = [n.state for n in order], order, set()
+            else:
+                self.explored, self.enodes, self.eset = st.saved
+        elif op == "beam":                    # Local Beam: states = all_successors[:k]
+            if not undo:
+                st.prios = (self.q, self.current)
+                self.q = list(st.rets)
+                self.current = self.q[0]
+            else:
+                self.q, self.current = st.prios
         elif op == "restart":                 # IDS: lần lặp mới -> bảng Empty (các node đã gọi) làm mới
             if not undo:
                 st.saved = (self.explored, self.enodes, self.eset)
@@ -1333,6 +1552,83 @@ def code_lines(algo, game, initial, goal, limit=None):
             (f"                    insert(frontier, child, {pr}(problem, child))", "replace_child"),
             ("", None),
             ("    return None, None", "return_none"),
+        ]
+    elif algo == "LBS":            # notebook Buoi11 Local Beam Search - cell 4
+        body = [
+            ("# hàm thuật toán Local Beam Search", None),
+            ("# trả về trạng thái goal (None nếu thất bại) và đường đi", None),
+            ("def LOCAL_BEAM_SEARCH(problem, k, max_iterations = 1000):", "lbs_def"),
+            ("    # k trạng thái sinh ngẫu nhiên", None),
+            ("    states = [problem.random_state() for _ in range(k)]", "lbs_init"),
+            ("    parent = {s: None for s in states}  # lưu trạng thái cha", "lbs_parent_init"),
+            ("", None),
+            ("    for iteration in range(max_iterations):", "lbs_for"),
+            ('        print(f"Iteration {iteration}: VALUE = "', "lbs_print"),
+            ('              f"{[problem.value(s) for s in states]}")', "lbs_print"),
+            ("", None),
+            ("        # nếu có trạng thái là goal thì trả về", None),
+            ("        for s in states:", "lbs_for_s"),
+            ("            if is_goal(problem, s):", "lbs_goal"),
+            ("                return s, trace(parent, s)", "lbs_return"),
+            ("", None),
+            ("        # tất cả successor của tất cả trạng thái (bỏ trùng)", None),
+            ("        all_successors = []", "lbs_all_init"),
+            ("        for s in states:", "lbs_for_s2"),
+            ("            for child in successors(problem, s):", "lbs_for_child"),
+            ("                if child not in all_successors:", "lbs_if_new"),
+            ("                    all_successors.append(child)", "lbs_append"),
+            ("                    if child not in parent:", "lbs_if_parent"),
+            ("                        parent[child] = s", "lbs_set_parent"),
+            ("", None),
+            ("        if len(all_successors) == 0:", "lbs_if_empty"),
+            ("            return None, None", "lbs_return_none"),
+            ("", None),
+            ("        # chọn k trạng thái tốt nhất (VALUE lớn nhất)", None),
+            ("        all_successors.sort(key=problem.value, reverse=True)", "lbs_sort"),
+            ("        states = all_successors[:k]", "lbs_select"),
+            ("", None),
+            ("    return None, None", "lbs_return_none2"),
+        ]
+    elif algo == "AO":             # notebook Buoi11 AND-OR Search - cell 2, 3, 4
+        body = [
+            ("# hàm OR-SEARCH: robot được chọn hành động, chỉ cần 1 hành động thành công", None),
+            ("# kế hoạch: [] nếu đã tới goal, hoặc [action, {kết quả: kế hoạch con}]", None),
+            ("def OR_SEARCH(problem, state, path):", "or_def"),
+            ("    # S2: trạng thái hiện tại là goal thì không cần làm gì", None),
+            ("    if is_goal(problem, state):", "or_goal"),
+            ("        return []", "or_return_goal"),
+            ("    # quay lại trạng thái đã đi qua -> vòng lặp -> thất bại", None),
+            ("    if state in path:", "or_in_path"),
+            ("        return None", "or_return_loop"),
+            ("", None),
+            ("    # S3: thử lần lượt các hành động", None),
+            ("    for action in problem.actions(state):", "or_for"),
+            ("        # S4: tập tất cả trạng thái kết quả của hành động", None),
+            ("        plan = AND_SEARCH(problem, problem.results(state, action),", "or_and_call"),
+            ("                          [state] + path)", "or_and_call"),
+            ("        # S6: mọi kết quả đều giải được -> chấp nhận hành động", None),
+            ("        if plan is not None:", "or_if_plan"),
+            ("            return [action, plan]", "or_return_plan"),
+            ("        # S7: có kết quả không giải được -> thử hành động khác", None),
+            ("", None),
+            ("    # S8: không hành động nào thỏa mãn", None),
+            ("    return None", "or_return_none"),
+            ("", None),
+            ("# hàm AND-SEARCH: môi trường chọn kết quả, MỌI kết quả phải có kế hoạch", None),
+            ("def AND_SEARCH(problem, states, path):", "and_def"),
+            ("    plans = {}", "and_plans_init"),
+            ("    # S5: tìm kế hoạch cho từng trạng thái kết quả", None),
+            ("    for s in states:", "and_for"),
+            ("        plan = OR_SEARCH(problem, s, path)", "and_or_call"),
+            ("        if plan is None:", "and_if_none"),
+            ("            return None", "and_return_none"),
+            ("        plans[s] = plan", "and_set"),
+            ("    return plans", "and_return"),
+            ("", None),
+            ("# hàm thuật toán AND-OR Search", None),
+            ("def AND_OR_SEARCH(problem):", "ao_def"),
+            ("    # S1: bắt đầu từ trạng thái ban đầu", None),
+            ("    return OR_SEARCH(problem, problem.initial_state, [])", "ao_call"),
         ]
     elif algo == "HC":             # notebook Buoi10 Hill Climbing - cell 3
         body = [
@@ -1498,6 +1794,8 @@ def code_lines(algo, game, initial, goal, limit=None):
             ("", None),
             ("    return None", "return_none"),
         ]
+    if algo in ("LBS", "AO"):
+        return body + [("", None)] + _setup_b11(algo, game, initial, goal, limit)
     ucs_ = algo == "UCS"
     if game == "puzzle":        # cell chạy thử 8-puzzle
         setup = [("# ---------------- 8-puzzle ----------------", None),
@@ -1557,6 +1855,39 @@ def code_lines(algo, game, initial, goal, limit=None):
     return body + [("", None)] + setup
 
 
+def _setup_b11(algo, game, initial, goal, param):
+    """Phần chạy thử (Buoi11) hiển thị dưới code thuật toán."""
+    if algo == "LBS":
+        if game == "puzzle":
+            return [("# ---------------- 8-puzzle ----------------", None),
+                    (f"goal = {_q(goal)}", "setup_goal"),
+                    ("# trạng thái đầu: k trạng thái ngẫu nhiên giải được", "setup_cost"),
+                    ("problem = Problem(goal, actions_puzzle, result_puzzle,", "setup_problem"),
+                    ("                  value_puzzle, random_state_puzzle)", "setup_problem"),
+                    ("random.seed(24110080)  # cố định seed", "setup_seed"),
+                    (f"state, path = LOCAL_BEAM_SEARCH(problem, k = {param})", "call")]
+        return [("# -------------- vacuum robot ---------------", None),
+                (f"goal = lambda s: s[1] == {_q(goal)}", "setup_goal"),
+                ("# trạng thái đầu: k trạng thái ngẫu nhiên", "setup_cost"),
+                ("problem = Problem(goal, actions_vacuum, result_vacuum,", "setup_problem"),
+                ("                  value_vacuum, random_state_vacuum)", "setup_problem"),
+                ("random.seed(24110080)  # cố định seed", "setup_seed"),
+                (f"state, path = LOCAL_BEAM_SEARCH(problem, k = {param})", "call")]
+    if game == "puzzle":
+        return [("# AND-OR Search dùng cho môi trường KHÔNG XÁC ĐỊNH:", None),
+                ("# chỉ áp dụng cho Vacuum Robot (results trả về nhiều kết quả).", None)]
+    fn = "results_slide_vacuum" if param == "slide" else "results_erratic_vacuum"
+    note = ("# slide: Suck có thể hút hỏng, phòng vẫn bẩn" if param == "slide"
+            else "# erratic: Suck có thể sạch luôn phòng bên / làm bẩn lại")
+    return [("# -------- vacuum robot " + ("theo slide" if param == "slide" else "thất thường") + " --------", None),
+            (f"initial = {_q(initial)}", "setup_init"),
+            (f"goal = lambda s: s[1] == {_q(goal)}", "setup_goal"),
+            (note, "setup_cost"),
+            ("problem = Problem(initial, goal, actions_vacuum,", "setup_problem"),
+            (f"                  {fn})", "setup_problem"),
+            ("plan = AND_OR_SEARCH(problem)", "call")]
+
+
 def _node_label(node):
     return "root" if node.action is None else node.action
 
@@ -1567,6 +1898,13 @@ def init_trace(algo, root_is_goal, limit=None):
         return [("setup_init", ""), ("setup_goal", ""), ("setup_problem", ""), ("setup_limit", f"limit = {limit}"),
                 ("call", ""), ("dls_def", f"limit = {limit}"), ("dls_node", "node = root"),
                 ("dls_return", "gọi recursive_DLS(root)")]
+    if algo == "LBS":
+        return [("setup_goal", ""), ("setup_cost", ""), ("setup_problem", ""), ("setup_seed", ""),
+                ("call", f"k = {limit}"), ("lbs_def", f"k = {limit}"), ("lbs_init", f"{limit} trạng thái ngẫu nhiên"),
+                ("lbs_parent_init", "")]
+    if algo == "AO":
+        return [("setup_init", ""), ("setup_goal", ""), ("setup_cost", ""), ("setup_problem", ""), ("call", ""),
+                ("ao_def", ""), ("ao_call", "OR_SEARCH(initial, [])")]
     if algo == "HC":
         return [("setup_init", ""), ("setup_goal", ""), ("setup_cost", ""), ("setup_problem", ""), ("call", ""),
                 ("hc_def", ""), ("hc_init", "current = trạng thái đầu"), ("hc_path_init", "")]
@@ -1655,6 +1993,10 @@ def explain(algo, trace, i):
         if tg == "for":
             action = nt.split("=", 1)[-1].strip()
             break
+    if algo == "LBS":
+        return _explain_lbs(tag, note)
+    if algo == "AO":
+        return _explain_ao(tag, note)
     if algo in ("HC", "SA"):
         return _explain_local(tag, note)
     if algo == "RBFS":
@@ -1954,4 +2296,79 @@ def _explain_local(tag, note):
         return f"Tăng số lần đổi trạng thái: {note}."
     if tag == "sa_t_inc":
         return f"Sang vòng tiếp theo: {note}."
+    return ""
+
+
+def _explain_lbs(tag, note):
+    """Giải thích các dòng của LOCAL_BEAM_SEARCH (notebook Buoi11)."""
+    return {
+        "lbs_def": "Gọi Local Beam Search.",
+        "lbs_init": f"Sinh {note} (không dùng trạng thái đầu của bảng nhập).",
+        "lbs_parent_init": "parent lưu trạng thái cha để in đường đi.",
+        "lbs_for": f"Vòng lặp mới: {note}.",
+        "lbs_print": f"In VALUE của k trạng thái: {note}.",
+        "lbs_for_s": "Kiểm tra từng trạng thái trong beam có phải goal không.",
+        "lbs_goal": "Có trạng thái là goal!" if note == "True" else "Chưa trạng thái nào là goal.",
+        "lbs_return": "Trả về goal và đường đi từ trạng thái ngẫu nhiên ban đầu tới goal.",
+        "lbs_all_init": "Gom successor của tất cả trạng thái trong beam.",
+        "lbs_for_s2": f"Xét {note}.",
+        "lbs_for_child": f"Tổng cộng {note}.",
+        "lbs_if_new": f"Bỏ trùng còn {note}.",
+        "lbs_append": "Thêm successor mới vào all_successors.",
+        "lbs_if_parent": f"{note.capitalize()} → ghi lại trạng thái cha.",
+        "lbs_set_parent": "parent[child] = s.",
+        "lbs_if_empty": "Không có successor nào." if note == "True" else "Có successor → chọn k cái tốt nhất.",
+        "lbs_return_none": "Không có successor → thất bại.",
+        "lbs_sort": f"Sắp xếp all_successors theo VALUE giảm dần ({note}).",
+        "lbs_select": f"Giữ lại {note} làm beam mới (bảng Frontier).",
+        "lbs_return_none2": "Hết số vòng lặp tối đa mà chưa tới goal.",
+    }.get(tag, "")
+
+
+def _explain_ao(tag, note):
+    """Giải thích các dòng của OR_SEARCH / AND_SEARCH (notebook Buoi11)."""
+    if tag == "or_def":
+        return f"Gọi OR_SEARCH: {note} → thêm vào ngăn xếp đệ quy."
+    if tag == "or_goal":
+        return "Trạng thái này là goal!" if note == "True" else "Chưa phải goal."
+    if tag == "or_return_goal":
+        return "Đã tới goal → kế hoạch rỗng []."
+    if tag == "or_in_path":
+        return "Trạng thái đã có trong path → vòng lặp." if note == "True" else "Không lặp lại trạng thái cũ."
+    if tag == "or_return_loop":
+        return "Gặp vòng lặp → thất bại (None)."
+    if tag == "or_for":
+        return f"Robot thử hành động {note.split('=', 1)[-1].strip()}."
+    if tag == "or_and_call":
+        if note.startswith("plan"):
+            return f"AND_SEARCH trả về: {note.split('=', 1)[-1].strip()}."
+        return f"Hành động có {note.split(':', 1)[-1].strip()} → gọi AND_SEARCH (mọi kết quả phải giải được)."
+    if tag == "or_if_plan":
+        return "Mọi kết quả đều có kế hoạch → chọn hành động này." if note == "True" else "Có kết quả không giải được → thử hành động khác."
+    if tag == "or_return_plan":
+        return f"Trả về kế hoạch {note}."
+    if tag == "or_return_none":
+        return "Không hành động nào thỏa mãn → thất bại (None)."
+    if tag == "and_def":
+        return f"AND_SEARCH: môi trường có thể cho {note}."
+    if tag == "and_plans_init":
+        return "plans lưu kế hoạch con cho từng kết quả."
+    if tag == "and_for":
+        return f"Tìm kế hoạch cho kết quả {note.split('=', 1)[-1].strip()}."
+    if tag == "and_or_call":
+        return f"OR_SEARCH của kết quả này trả về: {note.split('=', 1)[-1].strip()}."
+    if tag == "and_if_none":
+        return "Kết quả này không có kế hoạch." if note == "True" else "Kết quả này có kế hoạch."
+    if tag == "and_return_none":
+        return "Một kết quả không giải được → cả AND_SEARCH thất bại."
+    if tag == "and_set":
+        return "Ghi kế hoạch con vào plans[s]."
+    if tag == "and_return":
+        return f"Mọi kết quả đều có kế hoạch ({note})."
+    if tag == "ao_def":
+        return "Gọi AND-OR Search."
+    if tag == "ao_call":
+        if note.startswith("→"):
+            return "Tìm được kế hoạch có điều kiện." if "kế hoạch" in note else "Không có kế hoạch nào chắc chắn thành công."
+        return "Bắt đầu OR_SEARCH từ trạng thái đầu với path rỗng."
     return ""

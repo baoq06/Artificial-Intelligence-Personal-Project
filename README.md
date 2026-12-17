@@ -1,6 +1,6 @@
-# Search Visualizer — BFS, DFS, UCS, DLS, IDS, GBFS, A*, RBFS, Hill Climbing & Simulated Annealing trên 8-Puzzle và Vacuum Robot
+# Search Visualizer — BFS, DFS, UCS, DLS, IDS, GBFS, A*, RBFS, Hill Climbing, Simulated Annealing, Local Beam & AND-OR trên 8-Puzzle và Vacuum Robot
 
-Ứng dụng **Python + Pygame** minh họa từng bước mười thuật toán tìm kiếm **BFS**, **DFS**, **UCS** (Uniform Cost Search), **DLS** (Depth-Limited Search), **IDS** (Iterative Deepening Search), **GBFS** (Greedy Best-First Search), **A\***, **RBFS** (Recursive Best-First Search) và hai thuật toán tìm kiếm cục bộ **Hill Climbing**, **Simulated Annealing** trên hai bài toán **8-Puzzle** và **Vacuum Robot**. Mỗi lần bấm *Next*, thuật toán chạy đúng **một dòng code**: bảng **Code** highlight dòng đó, các bảng Node, Frontier (Queue/Stack), Empty cập nhật ngay theo dòng vừa chạy (`dequeue`, `explored.add`, `enqueue`…). Nút *Node tiếp* chạy hết cả vòng lặp để xét xong một node. Khi tìm thấy goal, bảng **Đường đi** hiện toàn bộ đường đi từ đầu đến goal.
+Ứng dụng **Python + Pygame** minh họa từng bước mười hai thuật toán tìm kiếm **BFS**, **DFS**, **UCS** (Uniform Cost Search), **DLS** (Depth-Limited Search), **IDS** (Iterative Deepening Search), **GBFS** (Greedy Best-First Search), **A\***, **RBFS** (Recursive Best-First Search) và các thuật toán tìm kiếm cục bộ **Hill Climbing**, **Simulated Annealing**, **Local Beam Search**, cùng **AND-OR Search** cho môi trường không xác định trên hai bài toán **8-Puzzle** và **Vacuum Robot**. Mỗi lần bấm *Next*, thuật toán chạy đúng **một dòng code**: bảng **Code** highlight dòng đó, các bảng Node, Frontier (Queue/Stack), Empty cập nhật ngay theo dòng vừa chạy (`dequeue`, `explored.add`, `enqueue`…). Nút *Node tiếp* chạy hết cả vòng lặp để xét xong một node. Khi tìm thấy goal, bảng **Đường đi** hiện toàn bộ đường đi từ đầu đến goal.
 
 > **Sinh viên:** Mai Quốc Bảo · **MSSV:** 24110080 · HCM-UTE
 
@@ -8,7 +8,7 @@
 
 ## Tính năng
 
-- **Chọn trò chơi và thuật toán** bằng dropdown: 8-Puzzle / Vacuum Robot, BFS / DFS / UCS / DLS / IDS / GBFS / A* / RBFS / Hill Climbing / Simulated Annealing. Với DLS, chỉnh giới hạn độ sâu `limit` bằng nút `−` / `+` ở góc trên phải (hoặc phím `-` / `+`).
+- **Chọn trò chơi và thuật toán** bằng dropdown: 8-Puzzle / Vacuum Robot, BFS / DFS / UCS / DLS / IDS / GBFS / A* / RBFS / Hill Climbing / Simulated Annealing / Local Beam / AND-OR. Với DLS, chỉnh giới hạn độ sâu `limit` bằng nút `−` / `+` ở góc trên phải (hoặc phím `-` / `+`).
 - **Điều khiển từng bước**:
   - `Next` / `Prev`: chạy tới / lùi lại **1 dòng code**.
   - `Node tiếp`: chạy hết vòng lặp hiện tại (xét xong 1 node), highlight lướt qua các dòng còn lại.
@@ -96,6 +96,11 @@ Không có frontier / explored: chỉ có trạng thái `current` và hàm `VALU
 - **Simulated Annealing**: chọn ngẫu nhiên 1 successor, nhận trạng thái xấu hơn với xác suất `exp(delta / T)`, nhiệt độ `T = 0.995^t` giảm dần; chạy tới khi `T < 0.001` (khoảng 1378 vòng). Dùng cố định `seed = 24110080` như notebook nên mỗi lần chạy ra cùng kết quả.
 - **VALUE**: 8-Puzzle = -(tổng khoảng cách Manhattan); Vacuum = -(số phòng bẩn + 1 nếu robot còn phải sang phòng kia).
 
+### Local Beam Search, AND-OR Search (notebook Buoi11)
+
+- **Local Beam Search**: bắt đầu từ **k trạng thái ngẫu nhiên** (`random_state`, seed 24110080 như notebook; không dùng trạng thái đầu của bảng nhập). Mỗi vòng gom mọi successor (bỏ trùng), giữ lại k trạng thái có VALUE lớn nhất. Bảng **Frontier** = beam (k trạng thái hiện tại), bảng **Empty** = `all_successors` đã sắp theo VALUE (`CHỌN` = được giữ lại). Chỉnh **k** bằng nút `−` / `+` (mặc định 10 với 8-Puzzle, 2 với Vacuum).
+- **AND-OR Search**: chỉ dùng cho **Vacuum** (môi trường không xác định: `results` trả về nhiều kết quả). Mỗi bước = 1 lời gọi `OR_SEARCH`, bảng **Frontier** = ngăn xếp các lời gọi `OR_SEARCH`. Kết quả là **kế hoạch có điều kiện** dạng cây `if` (bảng Kế hoạch); nút *Phát lại* chạy thử kế hoạch (môi trường chọn ngẫu nhiên kết quả). Chọn mô hình `erratic` (vacuum thất thường, có kế hoạch) hoặc `slide` (Suck hút hỏng → không có kế hoạch) bằng nút `−` / `+`.
+
 ### Heuristic h(n) (dùng cho GBFS, A*, RBFS)
 
 - **8-Puzzle**: tổng khoảng cách Manhattan của các ô tới vị trí trong goal (`heuristic_puzzle`, notebook Buoi8). App cho đổi goal nên h được tính theo goal đang chọn (`problems.py`); với goal mặc định dùng đúng hàm của notebook.
@@ -125,7 +130,9 @@ Ví dụ với 8-Puzzle `((1,2,3),(4,0,6),(7,5,8))` → `((1,2,3),(4,5,6),(7,8,0
 ├── rbfs.py         # notebook Buoi9 chép đủ mọi cell: expand, RBFS_recursive() đệ quy, RBFS()      (chạy thử: python rbfs.py)
 ├── hill_climbing.py        # notebook Buoi10 chép đủ mọi cell: successors, VALUE, HILL_CLIMBING()  (chạy thử: python hill_climbing.py)
 ├── simulated_annealing.py  # notebook Buoi10 chép đủ mọi cell: schedule, SIMULATED_ANNEALING()     (chạy thử: python simulated_annealing.py)
-├── stepper.py      # 10 thuật toán chạy từng bước (BFSStepper … SimulatedAnnealingStepper, SearchMachine) + highlight dòng code
+├── local_beam_search.py    # notebook Buoi11 chép đủ mọi cell: random_state, LOCAL_BEAM_SEARCH()  (chạy thử: python local_beam_search.py)
+├── and_or_search.py        # notebook Buoi11 chép đủ mọi cell: OR_SEARCH, AND_SEARCH, print_plan (chạy thử: python and_or_search.py)
+├── stepper.py      # 12 thuật toán chạy từng bước (BFSStepper … AndOrStepper, SearchMachine) + highlight dòng code
 ├── scaling.py      # vẽ sắc nét ở độ phân giải thật của cửa sổ (HiDPI): Surface + hàm vẽ theo toạ độ logic, Viewport
 ├── problems.py     # khởi tạo bài toán cho app: trạng thái mặc định, tạo Problem, xáo trộn, kiểm tra giải được
 ├── ute_logo.png    # logo trường

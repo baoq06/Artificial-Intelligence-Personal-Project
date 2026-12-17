@@ -3,6 +3,8 @@
 Chạy:  python visualizer.py
 Phím tắt:  →  Next   ←  Prev   Space  Auto   R  Reset   ↑ ↓ / PgUp PgDn  cuộn trang
 """
+import contextlib
+import io
 import math
 import os
 import random
@@ -13,6 +15,7 @@ import time
 import pygame
 
 import scaling
+import and_or_search
 import simulated_annealing
 from problems import (PUZZLE_GOAL, PUZZLE_INIT, VACUUM_GOAL_ROOMS, VACUUM_INIT, make_puzzle_problem, make_vacuum_problem,
                       puzzle_solvable, random_puzzle, vacuum_reachable)
@@ -1243,11 +1246,17 @@ PAGE_H = INPUT_RECT.bottom + GAP
 
 GAMES = [("puzzle", "8-Puzzle"), ("vacuum", "Vacuum Robot")]
 ALGOS = [("BFS", "BFS"), ("DFS", "DFS"), ("UCS", "UCS"), ("DLS", "DLS"), ("IDS", "IDS"), ("GBFS", "GBFS"),
-         ("A*", "A*"), ("RBFS", "RBFS"), ("HC", "Hill Climbing"), ("SA", "Sim. Annealing")]
-ALGO_NAMES = {k: ("Simulated Annealing" if k == "SA" else n) for k, n in ALGOS}
+         ("A*", "A*"), ("RBFS", "RBFS"), ("HC", "Hill Climbing"), ("SA", "Sim. Annealing"), ("LBS", "Local Beam"),
+         ("AO", "AND-OR")]
+ALGO_NAMES = {k: n for k, n in ALGOS}
+ALGO_NAMES.update(SA="Simulated Annealing", LBS="Local Beam Search", AO="AND-OR Search")
 # DLS: giới hạn độ sâu mặc định cho từng trò (giống phần chạy thử của notebook Buoi7)
-DLS_LIMIT_DEFAULT = {"puzzle": 2, "vacuum": 3}
-DLS_LIMIT_MAX = 30
+# (tên tham số, các giá trị có thể chọn, giá trị mặc định theo trò) - giống phần chạy thử của notebook
+PARAMS = {
+    "DLS": ("limit", list(range(0, 31)), {"puzzle": 2, "vacuum": 3}),
+    "LBS": ("k", list(range(1, 21)), {"puzzle": 10, "vacuum": 2}),
+    "AO": ("results", ["erratic", "slide"], {"puzzle": "erratic", "vacuum": "erratic"}),
+}
 
 STUDENT_NAME = "Mai Quốc Bảo"
 STUDENT_ID = "24110080"
@@ -1320,7 +1329,7 @@ class App:
         self.btn_path = Button((0, 0, 100, 30), "Đường đi", "down", "secondary")
         self.controls = row + [self.btn_replay, self.btn_path]
         # DLS: chỉnh giới hạn độ sâu (nằm trong ô mô tả thuật toán ở header)
-        self.limits = dict(DLS_LIMIT_DEFAULT)
+        self.params = {}                    # (thuật toán, trò) -> giá trị tham số đang chọn
         self.btn_lim_minus = Button((0, 0, 26, 22), "−")
         self.btn_lim_plus = Button((0, 0, 26, 22), "+")
 
@@ -1352,7 +1361,13 @@ class App:
 
     @property
     def blocked(self):
-        return self.inp.warning() is not None
+        return self.inp.warning() is not None or self.algo_warning() is not None
+
+    def algo_warning(self):
+        """Thuật toán không dùng được cho trò đang chọn."""
+        if self.algo == "AO" and self.game == "puzzle":
+            return "AND-OR Search chỉ dùng cho Vacuum Robot (môi trường không xác định)"
+        return None
 
     @property
     def steps_per_sec(self):
@@ -1428,13 +1443,13 @@ class App:
         else:
             self.code.set_trace(m.trace_of(st), animate=animate, per_line=CODE_LINE_TIME,
                                 start=from_line, end=i)
-        if m.found is not None and m.found is not m.current:      # BFS: cuộn tới thẻ goal ở cuối Frontier
+        if self.algo == "BFS" and m.found is not None and m.found is not m.current:   # BFS: cuộn tới thẻ goal ở cuối Frontier
             fl = self.front_list
             fl.scroll(m.frontier_len // fl.cols - fl.rows_visible + 1, m.frontier_len + 1)
         if m.found is not None and self.printed_goal is not m.found:
             self.printed_goal = m.found
             self.print_path()
-        elif self.is_local and m.exhausted and self.printed_goal is not m.history[-1]:
+        elif (self.is_local or self.algo in ("LBS", "AO")) and m.exhausted and self.printed_goal is not m.history[-1]:
             self.printed_goal = m.history[-1]        # kẹt ở cực đại địa phương / T = 0 mà chưa tới goal
             self.print_path()
 
@@ -1448,8 +1463,8 @@ class App:
 
     @property
     def is_rec(self):
-        """Thuật toán đệ quy (DLS, IDS, RBFS): Frontier = ngăn xếp đệ quy, mỗi bước = 1 lời gọi."""
-        return self.algo in ("DLS", "IDS", "RBFS")
+        """Thuật toán đệ quy (DLS, IDS, RBFS, AND-OR): Frontier = ngăn xếp đệ quy, mỗi bước = 1 lời gọi."""
+        return self.algo in ("DLS", "IDS", "RBFS", "AO")
 
     @property
     def is_heur(self):
@@ -1498,7 +1513,7 @@ class App:
             return f"h={self.h_of(node)}"
         if self.algo == "A*":
             return f"f={node.path_cost + self.h_of(node)}"
-        if self.is_local:
+        if self.is_local or self.algo == "LBS":
             return f"v={self.value_of(node)}"
         if self.algo == "RBFS":           # f của node tại lần được gọi gần nhất (có thể đã được back up)
             fv = self.machine.strategy.f_at.get(id(node))
@@ -1510,14 +1525,30 @@ class App:
         return "—" if fv is None else fmt_f(fv)
 
     @property
-    def limit(self):
-        """DLS: giới hạn độ sâu đang dùng cho trò hiện tại."""
-        return self.limits[self.game]
+    def param(self):
+        """Tham số của thuật toán hiện tại (DLS: limit, Local Beam: k, AND-OR: mô hình results), None nếu không có."""
+        spec = PARAMS.get(self.algo)
+        if spec is None:
+            return None
+        return self.params.setdefault((self.algo, self.game), spec[2][self.game])
 
-    def set_limit(self, value):
-        value = int(clamp(value, 0, DLS_LIMIT_MAX))
-        if value != self.limit:
-            self.limits[self.game] = value
+    @property
+    def limit(self):
+        """Tham số truyền cho máy tìm kiếm (DLS: giới hạn độ sâu)."""
+        return self.param
+
+    def param_index(self):
+        return PARAMS[self.algo][1].index(self.param)
+
+    def set_param(self, step):
+        """Tăng / giảm tham số 1 nấc (nút − / + hoặc phím - / +)."""
+        spec = PARAMS.get(self.algo)
+        if spec is None:
+            return
+        values = spec[1]
+        i = int(clamp(self.param_index() + step, 0, len(values) - 1))
+        if values[i] != self.param:
+            self.params[(self.algo, self.game)] = values[i]
             self.rebuild()
 
     @property
@@ -1551,8 +1582,47 @@ class App:
         except (OSError, ValueError, UnicodeError):
             pass
 
+    def print_b11(self):
+        """Local Beam Search / AND-OR Search: in kết quả giống output notebook Buoi11."""
+        m = self.machine
+        out = [f"\n===== {ALGO_NAMES[self.algo]} - {GAME_NAMES[self.game]} ====="]
+        if self.algo == "LBS":
+            out += [f"Iteration {i}: VALUE = {st.costs}" for i, st in enumerate(m.history) if isinstance(st.costs, list)]
+            out.append("")
+            if m.found is None:
+                out.append("No solution")
+            else:
+                for i, st in enumerate(m.path_states()):
+                    out += [f"Step {i}: VALUE = {self.problem.value(st)}"] + self._print_state_lines(st) + [""]
+                out.append("Reached goal")
+            text = "\n".join(out)
+        else:
+            plan = m.history[-1].result if m.history else None
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                if plan is None:
+                    print("No solution")
+                else:
+                    print("Conditional plan:")
+                    and_or_search.print_plan(plan)
+                    print()
+                    saved = random.getstate()       # giống notebook: random.seed(24110080), chạy thử 3 lần
+                    random.seed(24110080)
+                    for i in range(1, 4):
+                        print(f"=== Run {i} ===")
+                        and_or_search.execute_plan(self.machine.strategy.p, plan)
+                        print()
+                    random.setstate(saved)
+            text = "\n".join(out) + "\n" + buf.getvalue()
+        try:
+            print(text, flush=True)
+        except (OSError, ValueError, UnicodeError):
+            pass
+
     def print_path(self):
         """In đường đi ra terminal giống output của notebook."""
+        if self.algo in ("LBS", "AO"):
+            return self.print_b11()
         if self.is_local:
             return self.print_local()
         m = self.machine
@@ -1639,10 +1709,24 @@ class App:
             self.auto = True
             self.auto_acc = 0.0
 
+    def ao_run(self):
+        """AND-OR: chạy thử kế hoạch như execute_plan của notebook (môi trường chọn ngẫu nhiên 1 kết quả)."""
+        m = self.machine
+        plan, p = m.history[-1].result, m.strategy.p
+        if not hasattr(self, "_ao_rng") or self._ao_plan is not plan:
+            self._ao_rng, self._ao_plan = random.Random(24110080), plan     # Run 1, 2, 3... giống notebook
+        state, states = p.initial_state, [p.initial_state]
+        while plan != []:
+            action, branches = plan
+            state = self._ao_rng.choice(p.results(state, action))
+            states.append(state)
+            plan = branches[state]
+        return states
+
     def start_replay(self):
         if self.machine.found is None:
             return
-        self.play_states = self.machine.path_states()
+        self.play_states = self.ao_run() if self.algo == "AO" else self.machine.path_states()
         self.play_idx = 0
         self.play_t = 0.0
         self.auto = False
@@ -1706,7 +1790,7 @@ class App:
         m = self.machine
         handled = False
         if FRONT_RECT.collidepoint(pos):
-            handled = self.front_list.scroll(dy, m.frontier_len + (1 if m.found and m.found is not m.current else 0))
+            handled = self.front_list.scroll(dy, m.frontier_len + (1 if self.algo == "BFS" and m.found and m.found is not m.current else 0))
         elif EMPTY_RECT.collidepoint(pos):
             handled = self.empty_list.scroll(dy, len(m.explored))
         elif PATH_RECT.collidepoint(pos):
@@ -1734,10 +1818,10 @@ class App:
             self.dd_game.open = self.dd_algo.open = False
         elif ev.key == pygame.K_r:
             self.rebuild()
-        elif self.is_dls and (ev.key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS) or ev.unicode == "+"):
-            self.set_limit(self.limit + 1)
-        elif self.is_dls and ev.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
-            self.set_limit(self.limit - 1)
+        elif self.algo in PARAMS and (ev.key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS) or ev.unicode == "+"):
+            self.set_param(+1)
+        elif self.algo in PARAMS and ev.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
+            self.set_param(-1)
         elif ev.key == pygame.K_DOWN:
             self.scroll_to(self.scroll_t + 70)
         elif ev.key == pygame.K_UP:
@@ -1767,11 +1851,11 @@ class App:
                 setter(lst[idx][0])
             if consumed:
                 return
-        if self.is_dls and self.btn_lim_minus.hit(pos):
-            self.set_limit(self.limit - 1)
+        if self.algo in PARAMS and self.btn_lim_minus.hit(pos):
+            self.set_param(-1)
             return
-        if self.is_dls and self.btn_lim_plus.hit(pos):
-            self.set_limit(self.limit + 1)
+        if self.algo in PARAMS and self.btn_lim_plus.hit(pos):
+            self.set_param(+1)
             return
         if self.machine.found is None and self.slider.hit(pos):
             self.slider.drag = True
@@ -1861,11 +1945,15 @@ class App:
         for b in self.controls:
             b.update(dt, mouse, down)
         chip = self._chip_rect()
+        slot = 66 if self.algo == "AO" else 30          # chỗ hiện giá trị giữa 2 nút
         self.btn_lim_plus.rect = pygame.Rect(chip.right - 14 - 26, chip.y + 26, 26, 22)
-        self.btn_lim_minus.rect = pygame.Rect(chip.right - 14 - 26 - 8 - 30 - 8 - 26, chip.y + 26, 26, 22)
-        self.btn_lim_minus.visible = self.btn_lim_plus.visible = self.is_dls
-        self.btn_lim_minus.enabled = self.limit > 0
-        self.btn_lim_plus.enabled = self.limit < DLS_LIMIT_MAX
+        self.btn_lim_minus.rect = pygame.Rect(chip.right - 14 - 26 - 8 - slot - 8 - 26, chip.y + 26, 26, 22)
+        has_param = self.algo in PARAMS
+        self.btn_lim_minus.visible = self.btn_lim_plus.visible = has_param
+        if has_param:
+            n = len(PARAMS[self.algo][1])
+            self.btn_lim_minus.enabled = self.param_index() > 0
+            self.btn_lim_plus.enabled = self.param_index() < n - 1
         self.btn_lim_minus.update(dt, mouse, down)
         self.btn_lim_plus.update(dt, mouse, down)
         self.slider.update(dt, mouse)
@@ -1941,17 +2029,22 @@ class App:
                     "IDS": ("Đệ quy", "Lặp sâu dần"),
                     "RBFS": ("Đệ quy", "Best-first đệ quy"),
                     "HC": ("Successors", "Leo đồi"),
+                    "LBS": ("Beam", "Chùm cục bộ"),
+                    "AO": ("Đệ quy", "Kế hoạch có điều kiện"),
                     "SA": ("Successors", "Luyện kim"),
                     "GBFS": ("Priority Queue theo h", "Tham lam theo heuristic"),
                     "A*": ("Priority Queue theo f = g + h", "Tìm kiếm A*")}[self.algo]
         chip = self._chip_rect()
         rrect(s, COL["panel"], chip, 14, 1, COL["border"])
         draw_text(s, f"{ALGO_NAMES[self.algo]} — {sub}", (chip.x + 16, chip.y + 9), 14, COL["text"], True)
-        if self.is_dls:
-            draw_text(s, "Đệ quy · check goal khi gọi · limit =", (chip.x + 16, chip.y + 37), 11, COL["muted"],
-                      False, "midleft")
+        if self.algo in PARAMS:
+            label = {"DLS": "Đệ quy · check goal khi gọi · limit =",
+                     "LBS": "Beam ngẫu nhiên · k =",
+                     "AO": "Mô hình results ="}[self.algo]
+            draw_text(s, label, (chip.x + 16, chip.y + 37), 11, COL["muted"], False, "midleft")
             mid = (self.btn_lim_minus.rect.right + self.btn_lim_plus.rect.x) / 2
-            draw_text(s, str(self.limit), (mid, chip.y + 37), 15, COL["orange"], True, "center")
+            draw_text(s, str(self.param), (mid, chip.y + 37), 15 if self.algo != "AO" else 13, COL["orange"], True,
+                      "center")
             self.btn_lim_minus.draw(s)
             self.btn_lim_plus.draw(s)
         elif self.algo == "IDS":
@@ -2005,15 +2098,16 @@ class App:
             act = f"{act} · depth {node.depth}/{self.cur_limit}"
         if self.algo == "RBFS" and node:
             act = f"{act} · f={self.rbfs_f(node)} · f_limit={fmt_f(self.cur_limit)}"
-        elif self.is_local and node:
+        elif (self.is_local or self.algo == "LBS") and node:
             act = f"{act} · VALUE={self.value_of(node)}"
         elif self.is_heur and node:
             act = (f"{act} · h={self.h_of(node)}" if self.algo == "GBFS"
                    else f"{act} · g={node.path_cost} h={self.h_of(node)}")
         rows = [
             ("Lời gọi" if self.is_rec else "Vòng lặp", str(m.iteration) + (" (đang chạy)" if m.sub else "")),
-            ("Successors" if self.is_local else "Frontier", str(m.frontier_len)),
-            (("Path" if self.algo == "HC" else "Moves") if self.is_local else "Empty",
+            ("Successors" if self.is_local else "Beam" if self.algo == "LBS" else "Frontier", str(m.frontier_len)),
+            (("Path" if self.algo == "HC" else "Moves") if self.is_local else
+             "Successors" if self.algo == "LBS" else "Empty",
              str(len(m.explored) - (1 if self.algo == "SA" else 0))),
             ("Hành động", act),
         ]
@@ -2026,7 +2120,9 @@ class App:
 
         # pill trạng thái
         warn = self.inp.warning()
-        if warn:
+        if self.algo_warning():
+            text, color, icon = "AND-OR chỉ dùng cho Vacuum Robot", COL["red"], "warn"
+        elif warn:
             text, color, icon = "Đầu vào không hợp lệ", COL["red"], "warn"
         elif self.fast:
             text, color, icon = f"Đang chạy nhanh… {m.cursor} bước", COL["accent"], "skip"
@@ -2041,8 +2137,16 @@ class App:
             elif self.is_local:
                 text = "Reached goal · " + (f"{len(m.path_actions())} bước" if self.algo == "HC"
                                             else f"{len(m.explored) - 1} moves")
+            elif self.algo == "LBS":
+                text = f"Reached goal · {len(m.path_actions())} bước từ trạng thái ngẫu nhiên"
+            elif self.algo == "AO":
+                text = "Tìm được kế hoạch"
         elif self.dls_cutoff:
             text, color, icon = f"Cutoff · chạm giới hạn độ sâu {self.limit}", COL["orange"], "warn"
+        elif m.exhausted and self.algo == "AO":
+            text, color, icon = "Không có kế hoạch chắc chắn thành công", COL["orange"], "warn"
+        elif m.exhausted and self.algo == "LBS":
+            text, color, icon = "Không tới goal (hết vòng lặp)", COL["orange"], "warn"
         elif m.exhausted and self.algo == "HC":
             text, color, icon = f"Kẹt ở cực đại địa phương · VALUE = {self.value_of(m.current)}", COL["orange"], "warn"
         elif m.exhausted and self.algo == "SA":
@@ -2073,7 +2177,9 @@ class App:
         m = self.machine
         R = NODE_RECT
         draw_panel(s, R, "Node", COL["accent"],
-                   subtitle=("lời gọi đệ quy gần nhất" if self.is_rec else
+                   subtitle=("lời gọi OR_SEARCH gần nhất" if self.algo == "AO" else
+                             "lời gọi đệ quy gần nhất" if self.is_rec else
+                             "trạng thái tốt nhất trong beam" if self.algo == "LBS" else
                              "trạng thái current" if self.is_local else "vừa lấy ra khỏi Frontier"))
         node = m.current
         goal = self.inp.goal_state()
@@ -2088,7 +2194,7 @@ class App:
             draw_text(s, "trong Frontier.", (x, card.y + 44), 13, COL["muted"])
             lines = wrap_text("Bấm Next để lấy node đầu tiên ra khỏi Frontier.", 13, R.w - 36)
         else:
-            child_goal = m.found is not None and m.found is not node      # BFS: goal là node con
+            child_goal = self.algo == "BFS" and m.found is not None and m.found is not node   # BFS: goal là node con
             is_goal = m.found is node                                     # DFS / root là goal
             fade = int(120 + 135 * min(1, self.node_age / 0.3))
             paint_card(s, card, self.game, node.state, gl, COL["green"] if is_goal else COL["accent"], 2, alpha=fade)
@@ -2115,6 +2221,9 @@ class App:
                           COL["orange"], True)
             elif self.algo == "HC":
                 draw_text(s, f"VALUE(current) = {self.value_of(node)}", (x, card.y + 66), 13, COL["orange"], True)
+            elif self.algo == "LBS":
+                draw_text(s, f"VALUE = {self.value_of(node)}  ·  k = {self.param}", (x, card.y + 66), 13,
+                          COL["orange"], True)
             elif self.algo == "SA":
                 t, T = self.sa_info()
                 draw_text(s, f"VALUE = {self.value_of(node)}  ·  T = {T:.3f}", (x, card.y + 66), 13,
@@ -2153,11 +2262,13 @@ class App:
                 "DLS": "ngăn xếp đệ quy · đường đi đang xét", "IDS": "ngăn xếp đệ quy · đường đi đang xét",
                 "RBFS": "ngăn xếp đệ quy · f lúc được gọi",
                 "HC": "successors · MAX = VALUE lớn nhất",
+                "LBS": "beam: k trạng thái hiện tại",
+                "AO": "ngăn xếp các lời gọi OR_SEARCH",
                 "SA": "successors · CHỌN = chọn ngẫu nhiên",
                 "GBFS": "Priority Queue · h nhỏ nhất trước", "A*": "Priority Queue · f = g + h nhỏ nhất"}[self.algo]
-        head_tag = {"BFS": "HEAD", "DFS": "TOP", "UCS": "MIN", "DLS": "TOP", "IDS": "TOP", "RBFS": "TOP", "HC": "MAX", "SA": "CHỌN", "GBFS": "MIN",
+        head_tag = {"BFS": "HEAD", "DFS": "TOP", "UCS": "MIN", "DLS": "TOP", "IDS": "TOP", "RBFS": "TOP", "HC": "MAX", "SA": "CHỌN", "LBS": "BEST", "AO": "TOP", "GBFS": "MIN",
                     "A*": "MIN"}[self.algo]
-        goal_node = m.found if (m.found is not None and m.found is not m.current) else None
+        goal_node = m.found if (self.algo == "BFS" and m.found is not None and m.found is not m.current) else None
         draw_panel(s, FRONT_RECT, "Frontier", COL["orange"],
                    subtitle=kind,
                    badge=f"{m.frontier_len} node" + (" + goal" if goal_node else ""),
@@ -2196,26 +2307,68 @@ class App:
             fresh = idx == 0 and added_now
             a, border, bw = 255, COL["border"], 1
             if fresh:
-                just = self.code.animating or (st is not None and m.ops_of(st)[i] in ("add", "call"))
+                just = self.code.animating or (st is not None and m.ops_of(st)[i] in ("add", "call", "path", "cands"))
                 if just:
                     a = int(70 + 185 * min(1, age / 0.35))
                 border = mix(COL["accent"], COL["border"], min(0.5, age / 1.6) if just else 0.5)
                 bw = 2
             cost = self.card_tag(m.enodes[len(m.enodes) - 1 - idx])
-            paint_card(surf, rect, self.game, state, gl, border, bw, a, "MỚI" if fresh else None, COL["accent"], cost)
+            tag = "MỚI" if fresh else None
+            if self.algo == "LBS":              # all_successors đã sắp xếp: k cái đầu được giữ lại làm beam mới
+                tag = "CHỌN" if idx < self.param else None
+                if tag:
+                    border, bw = COL["orange"], 2
+            paint_card(surf, rect, self.game, state, gl, border, bw, a, tag, COL["accent"], cost)
 
         draw_panel(s, EMPTY_RECT, "Empty", COL["gray"],
                    subtitle={"DLS": "đã gọi đệ quy (DLS không có explored)",
                              "IDS": "đã gọi trong lần lặp hiện tại",
                              "RBFS": "đã gọi đệ quy (RBFS không có explored)",
                              "HC": "path: các trạng thái đã đi qua",
-                             "SA": "các trạng thái đã nhận (moves)"}.get(self.algo, "đã thăm (explored)"),
+                             "SA": "các trạng thái đã nhận (moves)",
+                             "LBS": "all_successors theo VALUE · CHỌN = giữ lại",
+                             "AO": "các trạng thái đã gọi OR_SEARCH"}.get(self.algo, "đã thăm (explored)"),
                    badge=f"{len(m.explored)} node", badge_color=COL["gray"])
         self.empty_list.draw(s, len(m.explored), m.explored_slice, paint_empty, "Chưa thăm node nào")
+
+    def draw_plan_panel(self, s):
+        """AND-OR: vẽ kế hoạch có điều kiện dạng cây if (giống print_plan của notebook)."""
+        m, R = self.machine, PATH_RECT
+        plan = m.history[-1].result if (m.found is not None and m.history) else None
+        draw_panel(s, R, "Kế hoạch", COL["green"], subtitle="kế hoạch có điều kiện (cây if)",
+                   badge="Phát lại = chạy thử" if plan is not None else None, badge_color=COL["green"])
+        if plan is None:
+            msg = ("Không có kế hoạch chắc chắn thành công (Suck hút hỏng có thể lặp mãi)." if m.exhausted
+                   else "Chưa có kế hoạch — kế hoạch có điều kiện sẽ hiện ở đây.")
+            if self.algo_warning():
+                msg = "AND-OR Search chỉ dùng cho Vacuum Robot."
+            draw_text(s, msg, (R.centerx, R.centery + 10), 14, COL["muted"], False, "center")
+            return
+        lines = []
+
+        def walk(pl, ind):
+            if pl == []:
+                lines.append((ind, "Goal", COL["green"]))
+                return
+            action, branches = pl
+            lines.append((ind, action, COL["accent"]))
+            for st, sub in branches.items():
+                lines.append((ind, "if " + and_or_search.format_state(st) + ":", COL["muted"]))
+                walk(sub, ind + 1)
+        walk(plan, 0)
+        y = R.y + 46
+        for ind, text, col in lines:
+            if y > R.bottom - 22:
+                draw_text(s, "…", (R.x + 22, y), 14, COL["muted"], True)
+                break
+            draw_text(s, text, (R.x + 22 + 28 * ind, y), 14, col, True)
+            y += 22
 
     def draw_path_panel(self, s):
         m = self.machine
         R = PATH_RECT
+        if self.algo == "AO":
+            return self.draw_plan_panel(s)
         states = m.path_states()
         acts = m.path_actions()
         draw_panel(s, R, "Đường đi", COL["green"], subtitle="từ trạng thái đầu đến goal",
@@ -2229,6 +2382,8 @@ class App:
                 msg = "Kẹt ở cực đại địa phương — không tới được goal (xem path ở bảng Empty)."
             elif m.exhausted and self.algo == "SA":
                 msg = "Nhiệt độ đã về 0 mà chưa tới goal."
+            elif m.exhausted and self.algo == "LBS":
+                msg = "Hết số vòng lặp tối đa mà chưa tới goal."
             draw_text(s, msg, (R.centerx, R.centery + 10), 14, COL["muted"], False, "center")
             return
         # dòng hành động
@@ -2266,7 +2421,7 @@ class App:
             label = f"Bước {idx}" + (" · GOAL" if is_last else "")
             if self.is_ucs:
                 label = f"g={costs[idx]}" + (" · GOAL" if is_last else "")
-            elif self.is_local:             # giống notebook: in VALUE của từng bước
+            elif self.is_local or self.algo == "LBS":   # giống notebook: in VALUE của từng bước
                 label = f"VALUE={self.problem.value(state)}" + (" · GOAL" if is_last else "")
             elif self.is_heur:              # giống notebook: in h của từng bước
                 label = f"h={self.problem.heuristic(state)}" + (" · GOAL" if is_last else "")

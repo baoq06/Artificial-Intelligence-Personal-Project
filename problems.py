@@ -10,6 +10,7 @@ import random
 from astar import (GOAL_PUZZLE, Problem, actions_puzzle, actions_vacuum, heuristic_puzzle, heuristic_vacuum,
                    result_puzzle, result_vacuum, step_cost_puzzle, step_cost_vacuum)
 from hill_climbing import value_puzzle, value_vacuum
+from local_beam_search import random_state_puzzle, random_state_vacuum
 
 PUZZLE_INIT = ((1, 2, 3), (4, 0, 6), (7, 5, 8))
 PUZZLE_GOAL = ((1, 2, 3), (4, 5, 6), (7, 8, 0))
@@ -53,7 +54,25 @@ def make_puzzle_problem(initial, goal):
     Thêm problem.value = VALUE (dùng cho Hill Climbing / Simulated Annealing)."""
     problem = Problem(initial, goal, actions_puzzle, result_puzzle, step_cost_puzzle, heuristic_puzzle_for(goal))
     problem.value = value_puzzle_for(goal)
+    problem.random_state = random_state_puzzle_for(goal)
     return problem
+
+
+def random_state_puzzle_for(goal):
+    """Sinh ngẫu nhiên 1 trạng thái 8-puzzle giải được (Local Beam Search, Buoi11).
+    Goal mặc định -> dùng đúng random_state_puzzle của notebook; goal khác thì cùng cách xáo trộn
+    nhưng kiểm tra giải được theo goal đang chọn."""
+    if goal == GOAL_PUZZLE:
+        return random_state_puzzle
+
+    def random_state():
+        while True:
+            tiles = list(range(9))
+            random.shuffle(tiles)
+            state = (tuple(tiles[0:3]), tuple(tiles[3:6]), tuple(tiles[6:9]))
+            if puzzle_solvable(state, goal):
+                return state
+    return random_state
 
 
 def _inversions(state):
@@ -112,6 +131,7 @@ def make_vacuum_problem(initial, goal_rooms):
     goal = lambda s: s[1] == goal_rooms
     problem = Problem(initial, goal, actions_vacuum, result_vacuum, step_cost_vacuum, heuristic_vacuum_for(goal_rooms))
     problem.value = value_vacuum_for(goal_rooms)
+    problem.random_state = random_state_vacuum
     return problem
 
 
