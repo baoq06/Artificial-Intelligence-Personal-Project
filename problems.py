@@ -1,14 +1,15 @@
 """Khởi tạo các bài toán cho app: 8-puzzle và Vacuum robot.
 
 Problem, actions, result, step_cost và heuristic lấy từ astar.py (notebook Buoi8 A*) - bản đầy đủ nhất
-(Problem có thêm step_cost và heuristic; actions / result giống hệt các buổi trước). File này chỉ thêm phần
-riêng của app: trạng thái mặc định, hàm tạo Problem, heuristic theo goal đang chọn, xáo trộn ngẫu nhiên và
-kiểm tra đầu vào có giải được không.
+(Problem có thêm step_cost và heuristic; actions / result giống hệt các buổi trước). Hàm VALUE (Hill Climbing,
+Simulated Annealing) lấy từ hill_climbing.py (notebook Buoi10). File này chỉ thêm phần riêng của app: trạng thái
+mặc định, hàm tạo Problem, heuristic / VALUE theo goal đang chọn, xáo trộn ngẫu nhiên và kiểm tra đầu vào.
 """
 import random
 
 from astar import (GOAL_PUZZLE, Problem, actions_puzzle, actions_vacuum, heuristic_puzzle, heuristic_vacuum,
                    result_puzzle, result_vacuum, step_cost_puzzle, step_cost_vacuum)
+from hill_climbing import value_puzzle, value_vacuum
 
 PUZZLE_INIT = ((1, 2, 3), (4, 0, 6), (7, 5, 8))
 PUZZLE_GOAL = ((1, 2, 3), (4, 5, 6), (7, 8, 0))
@@ -38,9 +39,21 @@ def heuristic_puzzle_for(goal):
     return heuristic
 
 
+def value_puzzle_for(goal):
+    """VALUE của 8-puzzle (Buoi10): -Manhattan tới goal, càng lớn càng tốt, goal có VALUE = 0.
+    Goal mặc định -> dùng đúng value_puzzle của notebook."""
+    if goal == GOAL_PUZZLE:
+        return value_puzzle
+    h = heuristic_puzzle_for(goal)
+    return lambda state: -h(state)
+
+
 def make_puzzle_problem(initial, goal):
-    """Giống notebook: Problem(initial, goal, actions_puzzle, result_puzzle, step_cost_puzzle, heuristic_puzzle)."""
-    return Problem(initial, goal, actions_puzzle, result_puzzle, step_cost_puzzle, heuristic_puzzle_for(goal))
+    """Giống notebook: Problem(initial, goal, actions_puzzle, result_puzzle, step_cost_puzzle, heuristic_puzzle).
+    Thêm problem.value = VALUE (dùng cho Hill Climbing / Simulated Annealing)."""
+    problem = Problem(initial, goal, actions_puzzle, result_puzzle, step_cost_puzzle, heuristic_puzzle_for(goal))
+    problem.value = value_puzzle_for(goal)
+    return problem
 
 
 def _inversions(state):
@@ -76,10 +89,30 @@ def heuristic_vacuum_for(goal_rooms):
     return lambda state: sum(1 for r, w in zip(state[1], want_clean) if w and r == "Dirty")
 
 
+def value_vacuum_for(goal_rooms):
+    """VALUE của Vacuum (Buoi10): -(số phòng còn bẩn + 1 nếu robot còn phải sang phòng kia để hút).
+    Goal mặc định (cả 2 phòng sạch) -> dùng đúng value_vacuum của notebook."""
+    if tuple(goal_rooms) == ("Clean", "Clean"):
+        return value_vacuum
+    want_clean = [g == "Clean" for g in goal_rooms]
+
+    def value(state):
+        loc, rooms = state
+        need = [w and r == "Dirty" for r, w in zip(rooms, want_clean)]
+        h = sum(need)
+        if need["BA".index(loc)]:          # phòng còn lại (không phải phòng robot đang đứng) cần hút
+            h += 1
+        return -h
+    return value
+
+
 def make_vacuum_problem(initial, goal_rooms):
-    """Giống notebook: goal = lambda s: s[1] == ("Clean", "Clean")."""
+    """Giống notebook: goal = lambda s: s[1] == ("Clean", "Clean").
+    Thêm problem.value = VALUE (dùng cho Hill Climbing / Simulated Annealing)."""
     goal = lambda s: s[1] == goal_rooms
-    return Problem(initial, goal, actions_vacuum, result_vacuum, step_cost_vacuum, heuristic_vacuum_for(goal_rooms))
+    problem = Problem(initial, goal, actions_vacuum, result_vacuum, step_cost_vacuum, heuristic_vacuum_for(goal_rooms))
+    problem.value = value_vacuum_for(goal_rooms)
+    return problem
 
 
 def vacuum_reachable(initial, goal_rooms):

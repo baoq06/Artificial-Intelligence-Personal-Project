@@ -1,6 +1,6 @@
-# Search Visualizer — BFS, DFS, UCS, DLS, IDS, GBFS & A* trên 8-Puzzle và Vacuum Robot
+# Search Visualizer — BFS, DFS, UCS, DLS, IDS, GBFS, A*, RBFS, Hill Climbing & Simulated Annealing trên 8-Puzzle và Vacuum Robot
 
-Ứng dụng **Python + Pygame** minh họa từng bước bảy thuật toán tìm kiếm **BFS**, **DFS**, **UCS** (Uniform Cost Search), **DLS** (Depth-Limited Search), **IDS** (Iterative Deepening Search), **GBFS** (Greedy Best-First Search) và **A\*** trên hai bài toán **8-Puzzle** và **Vacuum Robot**. Mỗi lần bấm *Next*, thuật toán chạy đúng **một dòng code**: bảng **Code** highlight dòng đó, các bảng Node, Frontier (Queue/Stack), Empty cập nhật ngay theo dòng vừa chạy (`dequeue`, `explored.add`, `enqueue`…). Nút *Node tiếp* chạy hết cả vòng lặp để xét xong một node. Khi tìm thấy goal, bảng **Đường đi** hiện toàn bộ đường đi từ đầu đến goal.
+Ứng dụng **Python + Pygame** minh họa từng bước mười thuật toán tìm kiếm **BFS**, **DFS**, **UCS** (Uniform Cost Search), **DLS** (Depth-Limited Search), **IDS** (Iterative Deepening Search), **GBFS** (Greedy Best-First Search), **A\***, **RBFS** (Recursive Best-First Search) và hai thuật toán tìm kiếm cục bộ **Hill Climbing**, **Simulated Annealing** trên hai bài toán **8-Puzzle** và **Vacuum Robot**. Mỗi lần bấm *Next*, thuật toán chạy đúng **một dòng code**: bảng **Code** highlight dòng đó, các bảng Node, Frontier (Queue/Stack), Empty cập nhật ngay theo dòng vừa chạy (`dequeue`, `explored.add`, `enqueue`…). Nút *Node tiếp* chạy hết cả vòng lặp để xét xong một node. Khi tìm thấy goal, bảng **Đường đi** hiện toàn bộ đường đi từ đầu đến goal.
 
 > **Sinh viên:** Mai Quốc Bảo · **MSSV:** 24110080 · HCM-UTE
 
@@ -8,7 +8,7 @@
 
 ## Tính năng
 
-- **Chọn trò chơi và thuật toán** bằng dropdown: 8-Puzzle / Vacuum Robot, BFS / DFS / UCS / DLS / IDS / GBFS / A*. Với DLS, chỉnh giới hạn độ sâu `limit` bằng nút `−` / `+` ở góc trên phải (hoặc phím `-` / `+`).
+- **Chọn trò chơi và thuật toán** bằng dropdown: 8-Puzzle / Vacuum Robot, BFS / DFS / UCS / DLS / IDS / GBFS / A* / RBFS / Hill Climbing / Simulated Annealing. Với DLS, chỉnh giới hạn độ sâu `limit` bằng nút `−` / `+` ở góc trên phải (hoặc phím `-` / `+`).
 - **Điều khiển từng bước**:
   - `Next` / `Prev`: chạy tới / lùi lại **1 dòng code**.
   - `Node tiếp`: chạy hết vòng lặp hiện tại (xét xong 1 node), highlight lướt qua các dòng còn lại.
@@ -81,19 +81,27 @@ python visualizer.py
 
 Logic bám theo hai notebook bài tập (`Problem`, `Node`, `child_node`, `solution`), chỉ khác là thuật toán được tách thành từng dòng để có thể bấm *Next* / *Prev* (mỗi dòng có thể hoàn tác).
 
-| | BFS | DFS | UCS | DLS | IDS | GBFS | A* |
-|---|---|---|---|---|---|---|---|
-| Frontier | Queue (FIFO) | Stack (LIFO) | Priority Queue theo g(n) | Ngăn xếp đệ quy (đường đi root → node đang xét) | Ngăn xếp đệ quy, chạy lại DLS với limit = 0, 1, 2… | Priority Queue theo h(n) | Priority Queue theo f(n) = g(n) + h(n) |
-| Kiểm tra goal | Khi **sinh node con** | Khi **lấy node ra** | Khi **lấy node ra** | Khi **gọi đệ quy** `recursive_DLS(node, ...)` | Khi **gọi đệ quy** | Khi **lấy node ra** | Khi **lấy node ra** |
-| Bỏ qua node con | Đã ở Empty hoặc đã nằm trong Frontier | Chỉ cần đã ở Empty | Đã ở Empty, hoặc không rẻ hơn `best_cost` đã biết (đường rẻ hơn được `push` thêm; bản cũ khi lấy ra gặp `if node.state in explored: continue`) | Không có explored (tìm kiếm cây); `limit == 0` thì trả về `"cutoff"` | Không có explored (mỗi lần lặp làm mới bảng Empty) | Đã ở Empty; đã trong Frontier mà h nhỏ hơn thì `remove` node cũ + `insert` node mới | Như GBFS nhưng so sánh f |
-| Đường đi | Ít bước nhất | Có thể rất dài, không tối ưu | **Chi phí thấp nhất** | Đường đi trong giới hạn độ sâu, hoặc `"cutoff"` / `None` | Ít bước nhất (độ sâu nhỏ nhất) | Nhanh nhưng không đảm bảo tối ưu | **Chi phí thấp nhất** (h là heuristic chấp nhận được) |
+| | BFS | DFS | UCS | DLS | IDS | GBFS | A* | RBFS |
+|---|---|---|---|---|---|---|---|---|
+| Frontier | Queue (FIFO) | Stack (LIFO) | Priority Queue theo g(n) | Ngăn xếp đệ quy (đường đi root → node đang xét) | Ngăn xếp đệ quy, chạy lại DLS với limit = 0, 1, 2… | Priority Queue theo h(n) | Priority Queue theo f(n) = g(n) + h(n) | Ngăn xếp đệ quy, đi vào node con có f nhỏ nhất với f_limit = min(f_limit, f nhỏ thứ hai) |
+| Kiểm tra goal | Khi **sinh node con** | Khi **lấy node ra** | Khi **lấy node ra** | Khi **gọi đệ quy** `recursive_DLS(node, ...)` | Khi **gọi đệ quy** | Khi **lấy node ra** | Khi **lấy node ra** | Khi **gọi đệ quy** `RBFS_recursive(problem, node, f_limit)` |
+| Bỏ qua node con | Đã ở Empty hoặc đã nằm trong Frontier | Chỉ cần đã ở Empty | Đã ở Empty, hoặc không rẻ hơn `best_cost` đã biết (đường rẻ hơn được `push` thêm; bản cũ khi lấy ra gặp `if node.state in explored: continue`) | Không có explored (tìm kiếm cây); `limit == 0` thì trả về `"cutoff"` | Không có explored (mỗi lần lặp làm mới bảng Empty) | Đã ở Empty; đã trong Frontier mà h nhỏ hơn thì `remove` node cũ + `insert` node mới | Như GBFS nhưng so sánh f | Không có explored; f vượt f_limit thì quay lui và cập nhật (back up) f của node con |
+| Đường đi | Ít bước nhất | Có thể rất dài, không tối ưu | **Chi phí thấp nhất** | Đường đi trong giới hạn độ sâu, hoặc `"cutoff"` / `None` | Ít bước nhất (độ sâu nhỏ nhất) | Nhanh nhưng không đảm bảo tối ưu | **Chi phí thấp nhất** (h là heuristic chấp nhận được) | **Chi phí thấp nhất** như A*, nhưng chỉ nhớ đường đi đang xét |
 
-### Heuristic h(n) (dùng cho GBFS, A*)
+### Tìm kiếm cục bộ: Hill Climbing, Simulated Annealing (notebook Buoi10)
+
+Không có frontier / explored: chỉ có trạng thái `current` và hàm `VALUE` (càng lớn càng tốt, goal có VALUE = 0). Trong app, mỗi bước là 1 vòng `while`; bảng **Frontier** hiện các **successor** của current kèm VALUE (`MAX` = successor được Hill Climbing chọn, `CHỌN` = successor được Simulated Annealing chọn ngẫu nhiên), bảng **Empty** hiện các trạng thái đã đi qua.
+
+- **Hill Climbing**: đi tới successor có VALUE lớn nhất, dừng khi không còn successor tốt hơn → có thể **kẹt ở cực đại địa phương**.
+- **Simulated Annealing**: chọn ngẫu nhiên 1 successor, nhận trạng thái xấu hơn với xác suất `exp(delta / T)`, nhiệt độ `T = 0.995^t` giảm dần; chạy tới khi `T < 0.001` (khoảng 1378 vòng). Dùng cố định `seed = 24110080` như notebook nên mỗi lần chạy ra cùng kết quả.
+- **VALUE**: 8-Puzzle = -(tổng khoảng cách Manhattan); Vacuum = -(số phòng bẩn + 1 nếu robot còn phải sang phòng kia).
+
+### Heuristic h(n) (dùng cho GBFS, A*, RBFS)
 
 - **8-Puzzle**: tổng khoảng cách Manhattan của các ô tới vị trí trong goal (`heuristic_puzzle`, notebook Buoi8). App cho đổi goal nên h được tính theo goal đang chọn (`problems.py`); với goal mặc định dùng đúng hàm của notebook.
 - **Vacuum Robot**: số phòng còn bẩn (`heuristic_vacuum`).
 
-### Chi phí hành động (dùng cho UCS, GBFS, A*)
+### Chi phí hành động (dùng cho UCS, GBFS, A*, RBFS)
 
 - **8-Puzzle**: `Up` / `Down` tốn **1**, `Left` / `Right` tốn **2** (`step_cost_puzzle`, notebook Buoi6, trong `ucs.py`).
 - **Vacuum Robot**: `Suck` tốn **1**, `Left` / `Right` tốn **2** (`step_cost_vacuum`, notebook Buoi6, trong `ucs.py`).
@@ -114,7 +122,10 @@ Ví dụ với 8-Puzzle `((1,2,3),(4,0,6),(7,5,8))` → `((1,2,3),(4,5,6),(7,8,0
 ├── ids.py          # notebook Buoi8 IDS chép đủ mọi cell: IDS(problem, max_depth) gọi lại DLS           (chạy thử: python ids.py)
 ├── gbfs.py         # notebook Buoi8 GBFS chép đủ mọi cell: PriorityQueue, insert, find, remove, GBFS()  (chạy thử: python gbfs.py)
 ├── astar.py        # notebook Buoi8 A* chép đủ mọi cell: f = g + h, A_star(), heuristic Manhattan     (chạy thử: python astar.py)
-├── stepper.py      # 7 thuật toán chạy từng bước (BFSStepper … AStarStepper, SearchMachine) + highlight dòng code
+├── rbfs.py         # notebook Buoi9 chép đủ mọi cell: expand, RBFS_recursive() đệ quy, RBFS()      (chạy thử: python rbfs.py)
+├── hill_climbing.py        # notebook Buoi10 chép đủ mọi cell: successors, VALUE, HILL_CLIMBING()  (chạy thử: python hill_climbing.py)
+├── simulated_annealing.py  # notebook Buoi10 chép đủ mọi cell: schedule, SIMULATED_ANNEALING()     (chạy thử: python simulated_annealing.py)
+├── stepper.py      # 10 thuật toán chạy từng bước (BFSStepper … SimulatedAnnealingStepper, SearchMachine) + highlight dòng code
 ├── scaling.py      # vẽ sắc nét ở độ phân giải thật của cửa sổ (HiDPI): Surface + hàm vẽ theo toạ độ logic, Viewport
 ├── problems.py     # khởi tạo bài toán cho app: trạng thái mặc định, tạo Problem, xáo trộn, kiểm tra giải được
 ├── ute_logo.png    # logo trường

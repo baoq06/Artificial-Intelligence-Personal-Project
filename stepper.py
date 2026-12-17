@@ -1,4 +1,5 @@
-"""Thể hiện thuật toán trong app: chạy BFS / DFS / UCS / DLS / IDS / GBFS / A* TỪNG BƯỚC và highlight dòng code.
+"""Thể hiện thuật toán trong app: chạy BFS / DFS / UCS / DLS / IDS / GBFS / A* / RBFS / Hill Climbing /
+Simulated Annealing TỪNG BƯỚC và highlight dòng code.
 
   BFSStepper / DFSStepper / UCSStepper
         mỗi lần compute() = đúng 1 vòng `while` của BFS() (bfs.py) / DFS() (dfs.py) / UCS() (ucs.py),
@@ -6,6 +7,11 @@
   DLSStepper / IDSStepper
         chạy recursive_DLS() (dls.py / ids.py) từng dòng; mỗi lần compute() = đúng 1 lời gọi đệ quy
         (IDS: thêm vòng lặp tăng dần giới hạn độ sâu bên ngoài)
+  RBFSStepper
+        chạy RBFS_recursive() (rbfs.py) từng dòng; mỗi lần compute() = đúng 1 lời gọi đệ quy
+  HillClimbingStepper / SimulatedAnnealingStepper
+        tìm kiếm cục bộ: mỗi lần compute() = đúng 1 vòng `while` của HILL_CLIMBING() (hill_climbing.py) /
+        SIMULATED_ANNEALING() (simulated_annealing.py); Frontier = các successor của current
   GBFSStepper / AStarStepper
         mỗi lần compute() = đúng 1 vòng `while` của GBFS() (gbfs.py) / A_star() (astar.py), dùng chính
         PriorityQueue / insert / pop / find / in_frontier / remove của notebook
@@ -15,6 +21,8 @@
         nội dung code hiển thị, các dòng code đã chạy trong mỗi vòng (để highlight) và lời giải thích
 """
 import heapq
+import math
+import random
 import time
 from collections import Counter
 
@@ -23,7 +31,10 @@ import bfs
 import dfs
 import dls
 import gbfs
+import hill_climbing
 import ids
+import rbfs
+import simulated_annealing
 import ucs
 
 
@@ -109,6 +120,12 @@ class SearchAlgorithm:
     def has_next(self):
         """Còn bước nào để chạy không (khi đã chạy hết các bước trong lịch sử)."""
         return len(self.m.q) > 0
+
+    def on_call(self, st, undo):
+        """Thuật toán đệ quy: được gọi khi áp dụng / hoàn tác thao tác "call" của bước st."""
+
+    def after_init(self):
+        """Được gọi sau khi SearchMachine khởi tạo xong (tìm kiếm cục bộ: current = trạng thái đầu)."""
 
     def goal_test(self, state):
         raise NotImplementedError
@@ -477,6 +494,7 @@ class DLSStepper(SearchAlgorithm):
                 break
         st = Step(node, True, [node], goal)
         st.trace, st.ops, st.rets, st.final, st.result, st.lim = trace, ops, rets, final, result, lim
+        st.costs = getattr(node, "f", None)     # RBFS: giá trị f của node tại lúc được gọi
         st.exhaust = final and goal is None
         return st
 
@@ -515,6 +533,109 @@ class IDSStepper(DLSStepper):
             yield ("ids_check", "False", None, None)
         yield ("ids_for", "hết vòng lặp", None, None)
         yield ("ids_return_none", f"max_depth = {self.max_depth}", "end", None)
+
+
+# ##############################################################################
+# RBFS chạy từng bước - notebook Buoi9 (rbfs.py)
+# ##############################################################################
+
+def fmt_f(v):
+    """Giá trị f để hiển thị: số nguyên hoặc ∞."""
+    return "∞" if v == float("inf") else str(v)
+
+
+class RBFSStepper(DLSStepper):
+    """RBFS đệ quy: Frontier = ngăn xếp đệ quy (các lời gọi RBFS_recursive chưa return).
+
+    Mỗi bước = 1 lời gọi RBFS_recursive(problem, node, f_limit). Giá trị f của các node thay đổi trong lúc chạy
+    (backed-up), nên f hiển thị trên thẻ là f tại lúc node được gọi, và được hoàn tác đúng khi bấm Prev."""
+    name = "RBFS"
+    frontier_kind = "Ngăn xếp đệ quy (f_limit)"
+    mod = rbfs
+
+    def __init__(self, machine):
+        super().__init__(machine)
+        self._lim = float("inf")
+        self.f_at = {}                          # id(node) -> f của node ở lần được gọi gần nhất (để vẽ thẻ)
+
+    def on_call(self, st, undo):
+        key = id(st.popped)
+        if not undo:
+            st.saved = self.f_at.get(key)
+            self.f_at[key] = st.costs
+        elif st.saved is None:
+            self.f_at.pop(key, None)
+        else:
+            self.f_at[key] = st.saved
+
+    def _run(self):
+        m, mod = self.m, self.mod
+        problem, node = m.problem, m.root
+        node.f = mod.f(problem, node)                       # node.f = f(problem, node)
+        result, _ = yield from self._rec_rbfs(problem, node, float("inf"))
+        # (chỉ tới đây khi thất bại: tìm thấy goal thì app dừng ngay ở `return node, node.f`)
+        yield ("rbfs_call", "result = None", None, None)
+        yield ("rbfs_if_none", "True", None, None)
+        yield ("rbfs_return_none", "", "end", None)
+
+    def _rec_rbfs(self, problem, node, f_limit):
+        mod = self.mod
+        label = "root" if node.action is None else node.action
+        self._lim = f_limit                                 # f_limit của lời gọi này (đọc trong compute)
+        yield ("rb_def", f"node = {label}, f = {fmt_f(node.f)}, f_limit = {fmt_f(f_limit)}", "call", node)
+        if mod.is_goal(problem, node.state):
+            yield ("rb_goal", "True", None, None)
+            yield ("rb_return_goal", f"f = {fmt_f(node.f)}", "found", node)
+            return node, node.f
+        yield ("rb_goal", "False", None, None)
+
+        successors = mod.expand(problem, node)
+        yield ("rb_expand", f"{len(successors)} node con", None, None)
+        if len(successors) == 0:
+            yield ("rb_if_empty", "True", None, None)
+            yield ("rb_return_inf", "f = ∞", "ret", node)
+            return None, float("inf")
+        yield ("rb_if_empty", "False", None, None)
+
+        for child in successors:
+            yield ("rb_for_child", f"child = {child.action}", None, None)
+            fc = mod.f(problem, child)
+            child.f = max(fc, node.f)
+            yield ("rb_set_f", f"max({fmt_f(fc)}, {fmt_f(node.f)}) = {fmt_f(child.f)}", None, None)
+
+        while True:
+            yield ("rb_while", "True", None, None)
+            successors.sort(key=lambda n: n.f)
+            yield ("rb_sort", " ".join(f"{c.action}:{fmt_f(c.f)}" for c in successors), None, None)
+            best = successors[0]
+            yield ("rb_best", f"best = {best.action}, f = {fmt_f(best.f)}", None, None)
+            if best.f > f_limit:
+                yield ("rb_if_over", f"True · {fmt_f(best.f)} > {fmt_f(f_limit)}", None, None)
+                yield ("rb_return_fail", f"f = {fmt_f(best.f)}", "ret", node)
+                return None, best.f
+            yield ("rb_if_over", f"False · {fmt_f(best.f)} ≤ {fmt_f(f_limit)}", None, None)
+
+            if len(successors) > 1:
+                yield ("rb_if_alt", "True", None, None)
+                alternative = successors[1].f
+                yield ("rb_alt", f"alternative = {fmt_f(alternative)}", None, None)
+            else:
+                yield ("rb_if_alt", "False", None, None)
+                alternative = float("inf")
+                yield ("rb_alt_inf", "alternative = ∞", None, None)
+
+            new_limit = min(f_limit, alternative)
+            yield ("rb_call", f"f_limit = min({fmt_f(f_limit)}, {fmt_f(alternative)}) = {fmt_f(new_limit)}", None, None)
+            result, best.f = yield from self._rec_rbfs(problem, best, new_limit)
+            self._lim = f_limit                             # quay lại lời gọi này
+            yield ("rb_call", f"result = {'goal' if result is not None else 'None'}, best.f = {fmt_f(best.f)}",
+                   None, None)
+
+            if result is not None:
+                yield ("rb_if_result", "True", None, None)
+                yield ("rb_return_result", "", "ret", node)
+                return result, best.f
+            yield ("rb_if_result", "False", None, None)
 
 
 # ##############################################################################
@@ -645,11 +766,156 @@ class AStarStepper(GBFSStepper):
 
 
 # ##############################################################################
+# Tìm kiếm cục bộ - notebook Buoi10 Hill Climbing / Simulated Annealing
+# ##############################################################################
+
+class StateNode:
+    """Notebook tìm kiếm cục bộ chỉ làm việc với trạng thái; app gói trạng thái vào node (parent, action)
+    để vẽ bảng và đường đi giống các thuật toán khác."""
+    __slots__ = ("state", "parent", "action")
+
+    def __init__(self, state, parent=None, action=None):
+        self.state = state
+        self.parent = parent
+        self.action = action
+
+
+class LocalSearchStepper(SearchAlgorithm):
+    """Không có frontier / explored: m.current = trạng thái current, bảng Frontier = các successor của current
+    (successor được chọn đứng đầu), bảng Empty = các trạng thái đã đi qua. Mỗi bước = 1 vòng `while`."""
+    check_goal_at_init = False
+    replay = True
+    mod = hill_climbing
+
+    def make_root(self):
+        return StateNode(self.m.problem.initial_state)          # current = problem.initial_state
+
+    def start(self, root):
+        pass
+
+    def after_init(self):
+        self.m._explore(self.m.root)                            # path = [current]
+        self.m.current = self.m.root
+
+    def goal_test(self, state):
+        return self.mod.is_goal(self.m.problem, state)
+
+    def has_next(self):
+        h = self.m.history
+        return not (h and h[-1].final)
+
+    def frontier_slice(self, start, count):
+        return self.m.q[start:start + count]
+
+    def _succ_nodes(self, node):
+        """successors(problem, current) của notebook, kèm tên hành động để hiển thị."""
+        problem = self.m.problem
+        states = self.mod.successors(problem, node.state)
+        acts = problem.actions(node.state)
+        return states, [StateNode(st, node, a) for st, a in zip(states, acts)]
+
+    def _finish(self, st, node, trace, ops, tag, note):
+        """return current, ... : kết thúc thuật toán (tới goal -> found, không thì dừng)."""
+        goal = self.goal_test(node.state)
+        trace.append((tag, note))
+        ops.append("found" if goal else "end")
+        st.goal = node if goal else None
+        st.final, st.result = True, ("goal" if goal else "stop")
+        st.exhaust = not goal
+
+
+class HillClimbingStepper(LocalSearchStepper):
+    name = "HC"
+    frontier_kind = "Successors theo VALUE"
+    mod = hill_climbing
+
+    def compute(self):
+        m, problem = self.m, self.m.problem
+        node = m.current                                        # current
+        states, kids = self._succ_nodes(node)
+        neighbor = max(states, key=problem.value)               # neighbor = max(successors(...), key=problem.value)
+        best = next(k for k in kids if k.state == neighbor)
+        order = [best] + [k for k in sorted(kids, key=lambda k: -problem.value(k.state)) if k is not best]
+        vn, vc = problem.value(neighbor), problem.value(node.state)
+        st = Step(node, False, order, None)
+        st.costs = {"value": vc}
+        trace = [("hc_while", "True"), ("hc_max", f"neighbor = {best.action}, VALUE = {vn}"),
+                 ("hc_if", f"{vn} <= {vc} → {vn <= vc}")]
+        ops = [None, "succ", None]
+        if vn <= vc:                                            # return current, path
+            self._finish(st, node, trace, ops, "hc_return", f"VALUE = {vc}")
+        else:
+            trace += [("hc_move", f"current = {best.action}, VALUE = {vn}"), ("hc_append", f"len(path) = {len(m.explored) + 1}")]
+            ops += ["move", "path"]
+            st.rets = [best]
+        st.trace, st.ops = trace, ops
+        return st
+
+
+class SimulatedAnnealingStepper(LocalSearchStepper):
+    name = "SA"
+    frontier_kind = "Successor ngẫu nhiên"
+    mod = simulated_annealing
+    seed = 24110080                     # giống notebook: random.seed(24110080) -> chạy ra cùng kết quả
+
+    def __init__(self, machine):
+        super().__init__(machine)
+        self.rng = random.Random(self.seed)     # random riêng (cùng dãy số với random.seed của notebook)
+
+    def compute(self):
+        m, problem, mod = self.m, self.m.problem, self.mod
+        node = m.current
+        t = len(m.history) + 1                                  # t = 1, 2, ... (mỗi vòng t += 1)
+        T = mod.schedule(t)                                     # T = schedule(t)
+        moves = len(m.explored) - 1
+        st = Step(node, False, [], None)
+        st.costs = {"t": t, "T": T, "value": problem.value(node.state), "moves": moves}
+        trace = [("sa_while", "True"), ("sa_T", f"t = {t}, T = {T:.4f}" if T else f"t = {t}, T = 0")]
+        ops = [None, None]
+        if T == 0:                                              # if T == 0: return current, moves
+            trace.append(("sa_if_T0", "True"))
+            ops.append(None)
+            self._finish(st, node, trace, ops, "sa_return", f"moves = {moves}")
+            st.trace, st.ops = trace, ops
+            return st
+        trace.append(("sa_if_T0", "False"))
+        ops.append(None)
+
+        states, kids = self._succ_nodes(node)
+        next_state = self.rng.choice(states)                    # next_state = random.choice(successors(...))
+        chosen = next(k for k in kids if k.state == next_state)
+        st.kids = [chosen] + [k for k in kids if k is not chosen]
+        vn, vc = problem.value(next_state), problem.value(node.state)
+        delta = vn - vc
+        trace += [("sa_choice", f"next = {chosen.action}, VALUE = {vn}"), ("sa_delta", f"delta = {vn} - ({vc}) = {delta}")]
+        ops += ["succ", None]
+        if delta > 0:
+            trace += [("sa_if_better", "True"), ("sa_move1", f"current = {chosen.action}"),
+                      ("sa_inc1", f"moves = {moves + 1}")]
+            ops += [None, "move", "path"]
+            st.rets = [chosen]
+        else:
+            r = self.rng.random()                               # random.random() < math.exp(delta / T)
+            prob = math.exp(delta / T)
+            trace += [("sa_if_better", "False"), ("sa_if_prob", f"{r:.3f} < {prob:.3f} → {r < prob}")]
+            ops += [None, None]
+            if r < prob:
+                trace += [("sa_move2", f"current = {chosen.action}"), ("sa_inc2", f"moves = {moves + 1}")]
+                ops += ["move", "path"]
+                st.rets = [chosen]
+        trace.append(("sa_t_inc", f"t = {t + 1}"))
+        ops.append(None)
+        st.trace, st.ops = trace, ops
+        return st
+
+
+# ##############################################################################
 # Danh sách thuật toán: tên -> lớp (thêm thuật toán mới: thêm 1 dòng ở đây)
 # ##############################################################################
 
 ALGORITHMS = {cls.name: cls for cls in (BFSStepper, DFSStepper, UCSStepper, DLSStepper, IDSStepper,
-                                         GBFSStepper, AStarStepper)}
+                                         GBFSStepper, AStarStepper, RBFSStepper, HillClimbingStepper,
+                                         SimulatedAnnealingStepper)}
 
 
 # ##############################################################################
@@ -684,6 +950,7 @@ class SearchMachine:
         self.cursor = 0
         self.current = None
         self.found = None
+        self.strategy.after_init()
         if self.strategy.check_goal_at_init and self.strategy.goal_test(self.root.state):
             self.current = self.root
             self.found = self.root
@@ -741,7 +1008,7 @@ class SearchMachine:
         st, i = self.active_pos()
         if st is None or not st.added:
             return False
-        return any(o in ("add", "call") for o in self.ops_of(st)[:i + 1])
+        return any(o in ("add", "call", "path") for o in self.ops_of(st)[:i + 1])
 
     def trace_of(self, st):
         if st.trace is None:
@@ -882,6 +1149,7 @@ class SearchMachine:
                 self.strategy.unpush(st.popped)
                 self._unexplore(st.popped)
                 self.current = self.history[self.cursor - 1].popped if self.cursor > 0 else None
+            self.strategy.on_call(st, undo)
         elif op == "remove":                  # GBFS / A*: remove(frontier, existing)
             j = sum(1 for o in ops[:i] if o == "remove")
             old = st.removed[j]
@@ -891,6 +1159,19 @@ class SearchMachine:
             else:
                 self.strategy.restore(old)
                 self.fcount[old.state] += 1
+        elif op == "succ":                    # tìm kiếm cục bộ: Frontier = các successor của current
+            if not undo:
+                st.saved = self.q
+                self.q = list(st.kids)
+            else:
+                self.q = st.saved
+        elif op == "move":                    # tìm kiếm cục bộ: current = neighbor / next_state
+            self.current = st.popped if undo else st.rets[0]
+        elif op == "path":                    # tìm kiếm cục bộ: path.append(current) / moves += 1
+            if not undo:
+                self._explore(st.rets[0])
+            else:
+                self._unexplore(st.rets[0])
         elif op == "restart":                 # IDS: lần lặp mới -> bảng Empty (các node đã gọi) làm mới
             if not undo:
                 st.saved = (self.explored, self.enodes, self.eset)
@@ -1053,6 +1334,106 @@ def code_lines(algo, game, initial, goal, limit=None):
             ("", None),
             ("    return None, None", "return_none"),
         ]
+    elif algo == "HC":             # notebook Buoi10 Hill Climbing - cell 3
+        body = [
+            ("# hàm thuật toán Hill Climbing", None),
+            ("# trả về trạng thái dừng và các trạng thái đã đi qua (để in ra từng bước)", None),
+            ("def HILL_CLIMBING(problem):", "hc_def"),
+            ("    current = problem.initial_state", "hc_init"),
+            ("    path = [current]", "hc_path_init"),
+            ("", None),
+            ("    while True:", "hc_while"),
+            ("        # successor có VALUE lớn nhất", None),
+            ("        neighbor = max(successors(problem, current),", "hc_max"),
+            ("                       key=problem.value)", "hc_max"),
+            ("", None),
+            ("        if problem.value(neighbor) <= problem.value(current):", "hc_if"),
+            ("            return current, path", "hc_return"),
+            ("", None),
+            ("        current = neighbor", "hc_move"),
+            ("        path.append(current)", "hc_append"),
+        ]
+    elif algo == "SA":             # notebook Buoi10 Simulated Annealing - cell 3, 4
+        body = [
+            ("# hàm schedule: nhiệt độ giảm dần theo thời gian, T = T0 * alpha^t", None),
+            ("# khi T quá nhỏ thì coi như T = 0 để dừng thuật toán", None),
+            ("def schedule(t, T0 = 1, alpha = 0.995, T_min = 0.001):", None),
+            ("    T = T0 * (alpha ** t)", None),
+            ("    if T < T_min:", None),
+            ("        return 0", None),
+            ("    return T", None),
+            ("", None),
+            ("# hàm thuật toán Simulated Annealing", None),
+            ("# trả về trạng thái cuối và số lần đổi trạng thái", None),
+            ("def SIMULATED_ANNEALING(problem, schedule):", "sa_def"),
+            ("    current = problem.initial_state", "sa_init"),
+            ("    moves = 0", "sa_moves_init"),
+            ("", None),
+            ("    t = 1", "sa_t_init"),
+            ("    while True:", "sa_while"),
+            ("        T = schedule(t)", "sa_T"),
+            ("", None),
+            ("        if T == 0:", "sa_if_T0"),
+            ("            return current, moves", "sa_return"),
+            ("", None),
+            ("        # chọn ngẫu nhiên một successor", None),
+            ("        next_state = random.choice(", "sa_choice"),
+            ("            successors(problem, current))", "sa_choice"),
+            ("        delta = problem.value(next_state) - \\", "sa_delta"),
+            ("                problem.value(current)", "sa_delta"),
+            ("", None),
+            ("        if delta > 0:", "sa_if_better"),
+            ("            current = next_state", "sa_move1"),
+            ("            moves += 1", "sa_inc1"),
+            ("        else:", None),
+            ("            # nhận trạng thái xấu hơn với xác suất exp(delta / T)", None),
+            ("            if random.random() < math.exp(delta / T):", "sa_if_prob"),
+            ("                current = next_state", "sa_move2"),
+            ("                moves += 1", "sa_inc2"),
+            ("", None),
+            ("        t += 1", "sa_t_inc"),
+        ]
+    elif algo == "RBFS":           # notebook Buoi9 - cell 7, 8
+        body = [
+            ("# hàm đệ quy RBFS, trả về (node goal hoặc None nếu thất bại, giá trị f mới)", None),
+            ("def RBFS_recursive(problem, node, f_limit):", "rb_def"),
+            ("    if is_goal(problem, node.state):", "rb_goal"),
+            ("        return node, node.f", "rb_return_goal"),
+            ("", None),
+            ("    successors = expand(problem, node)", "rb_expand"),
+            ("    if len(successors) == 0:", "rb_if_empty"),
+            ('        return None, float("inf")', "rb_return_inf"),
+            ("", None),
+            ("    for child in successors:", "rb_for_child"),
+            ("        child.f = max(f(problem, child), node.f)", "rb_set_f"),
+            ("", None),
+            ("    while True:", "rb_while"),
+            ("        successors.sort(key=lambda n: n.f)", "rb_sort"),
+            ("        best = successors[0]  # successor có f nhỏ nhất", "rb_best"),
+            ("        if best.f > f_limit:", "rb_if_over"),
+            ("            return None, best.f", "rb_return_fail"),
+            ("", None),
+            ("        # f nhỏ thứ hai trong các successor", None),
+            ("        if len(successors) > 1:", "rb_if_alt"),
+            ("            alternative = successors[1].f", "rb_alt"),
+            ("        else:", None),
+            ('            alternative = float("inf")', "rb_alt_inf"),
+            ("", None),
+            ("        result, best.f = RBFS_recursive(problem, best,", "rb_call"),
+            ("                                        min(f_limit, alternative))", "rb_call"),
+            ("", None),
+            ("        if result is not None:", "rb_if_result"),
+            ("            return result, best.f", "rb_return_result"),
+            ("", None),
+            ("# hàm thuật toán RBFS (Recursive Best First Search)", None),
+            ("def RBFS(problem):", "rbfs_def"),
+            ("    node = Node(problem.initial_state)", "rbfs_node"),
+            ("    node.f = f(problem, node)", "rbfs_f"),
+            ('    result, _ = RBFS_recursive(problem, node, float("inf"))', "rbfs_call"),
+            ("    if result is None:", "rbfs_if_none"),
+            ("        return None, None", "rbfs_return_none"),
+            ("    return solution(result), result.path_cost", "rbfs_return"),
+        ]
     elif algo in ("DLS", "IDS"):   # notebook Buoi7 - cell 5, 6 (IDS: Buoi8 - cell 5, 6, 7)
         body = [
             ("# hàm đệ quy tìm kiếm giới hạn độ sâu", None),
@@ -1127,7 +1508,11 @@ def code_lines(algo, game, initial, goal, limit=None):
                       ('    if action in ("Up", "Down"):', "setup_cost"),
                       ("        return 1", "setup_cost"),
                       ("    return 2", "setup_cost")]
-        if algo in ("GBFS", "A*"):   # Buoi8 - cell 12: step_cost_puzzle + heuristic_puzzle
+        if algo in ("HC", "SA"):            # Buoi10 - VALUE = -Manhattan
+            setup += [("# value_puzzle: -tổng khoảng cách Manhattan (goal có VALUE = 0)", "setup_cost"),
+                      ("problem = Problem(initial, goal, actions_puzzle, result_puzzle,", "setup_problem"),
+                      ("                  value_puzzle)", "setup_problem")]
+        elif algo in ("GBFS", "A*", "RBFS"):   # Buoi8 / Buoi9: step_cost_puzzle + heuristic_puzzle
             setup += [("# step_cost_puzzle: Up/Down tốn 1, Left/Right tốn 2", "setup_cost"),
                       ("# heuristic_puzzle: tổng khoảng cách Manhattan tới goal", "setup_cost"),
                       ("problem = Problem(initial, goal, actions_puzzle, result_puzzle,", "setup_problem"),
@@ -1144,7 +1529,11 @@ def code_lines(algo, game, initial, goal, limit=None):
                       ('    if action == "Suck":', "setup_cost"),
                       ("        return 1", "setup_cost"),
                       ("    return 2", "setup_cost")]
-        if algo in ("GBFS", "A*"):   # Buoi8 - cell 14: step_cost_vacuum + heuristic_vacuum
+        if algo in ("HC", "SA"):            # Buoi10 - VALUE = -(phòng bẩn + 1 nếu còn phải di chuyển)
+            setup += [("# value_vacuum: -(số phòng bẩn + 1 nếu còn phải sang phòng kia)", "setup_cost"),
+                      ("problem = Problem(initial, goal, actions_vacuum, result_vacuum,", "setup_problem"),
+                      ("                  value_vacuum)", "setup_problem")]
+        elif algo in ("GBFS", "A*", "RBFS"):   # Buoi8 / Buoi9: step_cost_vacuum + heuristic_vacuum
             setup += [("# step_cost_vacuum: Suck tốn 1, Left/Right tốn 2", "setup_cost"),
                       ("# heuristic_vacuum: số phòng còn bẩn", "setup_cost"),
                       ("problem = Problem(initial, goal, actions_vacuum, result_vacuum,", "setup_problem"),
@@ -1156,8 +1545,13 @@ def code_lines(algo, game, initial, goal, limit=None):
         setup += [(f"limit = {limit}", "setup_limit"), ("result = DLS(problem, limit)", "call")]
     elif algo == "IDS":         # Buoi8 IDS - cell 9, 11
         setup.append(("path, depth = IDS(problem)", "call"))
-    elif algo in ("GBFS", "A*"):
-        setup.append((f"path, cost = {'GBFS' if algo == 'GBFS' else 'A_star'}(problem)", "call"))
+    elif algo in ("GBFS", "A*", "RBFS"):
+        setup.append((f"path, cost = {'A_star' if algo == 'A*' else algo}(problem)", "call"))
+    elif algo == "HC":
+        setup.append(("state, path = HILL_CLIMBING(problem)", "call"))
+    elif algo == "SA":
+        setup += [("random.seed(24110080)  # cố định seed", "setup_seed"),
+                  ("state, moves = SIMULATED_ANNEALING(problem, schedule)", "call")]
     else:
         setup.append(((f"path, cost = {algo}(problem)" if ucs_ else f"path = {algo}(problem)"), "call"))
     return body + [("", None)] + setup
@@ -1173,6 +1567,17 @@ def init_trace(algo, root_is_goal, limit=None):
         return [("setup_init", ""), ("setup_goal", ""), ("setup_problem", ""), ("setup_limit", f"limit = {limit}"),
                 ("call", ""), ("dls_def", f"limit = {limit}"), ("dls_node", "node = root"),
                 ("dls_return", "gọi recursive_DLS(root)")]
+    if algo == "HC":
+        return [("setup_init", ""), ("setup_goal", ""), ("setup_cost", ""), ("setup_problem", ""), ("call", ""),
+                ("hc_def", ""), ("hc_init", "current = trạng thái đầu"), ("hc_path_init", "")]
+    if algo == "SA":
+        return [("setup_init", ""), ("setup_goal", ""), ("setup_cost", ""), ("setup_problem", ""),
+                ("setup_seed", ""), ("call", ""), ("sa_def", ""), ("sa_init", "current = trạng thái đầu"),
+                ("sa_moves_init", ""), ("sa_t_init", "")]
+    if algo == "RBFS":      # RBFS: tạo root, tính f(root) rồi gọi RBFS_recursive(root, f_limit = ∞)
+        return [("setup_init", ""), ("setup_goal", ""), ("setup_cost", ""), ("setup_problem", ""), ("call", ""),
+                ("rbfs_def", ""), ("rbfs_node", "node = root"), ("rbfs_f", ""),
+                ("rbfs_call", "f_limit = ∞")]
     if algo == "IDS":       # IDS: gọi IDS(problem); các lần gọi DLS chạy trong từng bước
         return [("setup_init", ""), ("setup_goal", ""), ("setup_problem", ""), ("call", ""),
                 ("ids_def", "max_depth = 50")]
@@ -1250,6 +1655,10 @@ def explain(algo, trace, i):
         if tg == "for":
             action = nt.split("=", 1)[-1].strip()
             break
+    if algo in ("HC", "SA"):
+        return _explain_local(tag, note)
+    if algo == "RBFS":
+        return _explain_rbfs(tag, note)
     if algo in ("DLS", "IDS"):
         return _explain_dls(tag, note, action)
     if algo in ("GBFS", "A*"):
@@ -1438,4 +1847,111 @@ def _explain_best_first(algo, tag, note, action):
         return f"Thêm node con ({action}) vào Frontier thay cho node cũ, {note}."
     if tag == "return_none":
         return "Không còn node nào để xét → không có lời giải."
+    return ""
+
+
+def _explain_rbfs(tag, note):
+    """Giải thích các dòng của RBFS_recursive / RBFS (notebook Buoi9)."""
+    if tag == "rb_def":
+        return f"Gọi đệ quy RBFS_recursive: {note} → thêm vào ngăn xếp đệ quy."
+    if tag == "rb_goal":
+        return "Node này là goal!" if note == "True" else "Node này chưa phải goal."
+    if tag == "rb_return_goal":
+        return "Trả về node goal → dừng (ngăn xếp đệ quy chính là đường đi)."
+    if tag == "rb_expand":
+        return f"Mở rộng node: sinh {note}."
+    if tag == "rb_if_empty":
+        return "Không có node con." if note == "True" else "Có node con → tính f cho từng con."
+    if tag == "rb_return_inf":
+        return "Không có node con → thất bại, f = ∞."
+    if tag == "rb_for_child":
+        return f"Xét {note}."
+    if tag == "rb_set_f":
+        return f"f(con) = max(f(con), f(cha)) = {note} (f không giảm khi đi xuống)."
+    if tag == "rb_while":
+        return "Lặp: chọn node con tốt nhất để đi tiếp."
+    if tag == "rb_sort":
+        return f"Sắp xếp các node con theo f: {note}."
+    if tag == "rb_best":
+        return f"Node con tốt nhất: {note}."
+    if tag == "rb_if_over":
+        new, lim = note.split("·", 1)[1].split(">" if note.startswith("True") else "≤")
+        if note.startswith("True"):
+            return f"f tốt nhất ({new.strip()}) vượt f_limit ({lim.strip()}) → quay lui."
+        return f"f tốt nhất ({new.strip()}) không vượt f_limit ({lim.strip()}) → đi tiếp vào node này."
+    if tag == "rb_return_fail":
+        return f"Thất bại, trả về {note} (giá trị backed-up) cho node cha; lời gọi này rời ngăn xếp."
+    if tag == "rb_if_alt":
+        return "Có node con thứ hai → lấy f của nó làm alternative." if note == "True" else "Chỉ có 1 node con."
+    if tag in ("rb_alt", "rb_alt_inf"):
+        return f"Phương án dự phòng: {note}."
+    if tag == "rb_call":
+        if note.startswith("result"):
+            return f"Lời gọi đệ quy đã trả về: {note} (cập nhật f của node con)."
+        return f"Gọi đệ quy cho node con tốt nhất với {note}."
+    if tag == "rb_if_result":
+        return "Đã tìm thấy goal → trả lên trên." if note == "True" else "Chưa tìm thấy → chọn lại node con tốt nhất."
+    if tag == "rb_return_result":
+        return "Trả kết quả lên hàm gọi nó."
+    if tag == "rbfs_def":
+        return "Gọi RBFS."
+    if tag == "rbfs_node":
+        return "Tạo node gốc (root) từ trạng thái đầu."
+    if tag == "rbfs_f":
+        return "Tính f(root) = g + h."
+    if tag == "rbfs_call":
+        return "Bắt đầu đệ quy từ root với f_limit = ∞." if note.startswith("f_limit") else ""
+    if tag in ("rbfs_if_none", "rbfs_return_none"):
+        return "Không tìm thấy lời giải."
+    return ""
+
+
+def _explain_local(tag, note):
+    """Giải thích các dòng của HILL_CLIMBING / SIMULATED_ANNEALING (notebook Buoi10)."""
+    if tag in ("hc_def", "sa_def"):
+        return "Gọi thuật toán tìm kiếm cục bộ."
+    if tag in ("hc_init", "sa_init"):
+        return "current = trạng thái đầu."
+    if tag == "hc_path_init":
+        return "path ghi lại các trạng thái đã đi qua."
+    if tag in ("hc_while", "sa_while"):
+        return "Lặp: xét các successor của current."
+    if tag == "hc_max":
+        return f"Chọn successor có VALUE lớn nhất: {note}."
+    if tag == "hc_if":
+        if note.endswith("True"):
+            return f"Không có successor tốt hơn ({note.split('→')[0].strip()}) → dừng."
+        return f"Successor tốt hơn current ({note.split('→')[0].strip()} sai) → đi tiếp."
+    if tag == "hc_return":
+        return f"Trả về current ({note}): tới goal, hoặc kẹt ở cực đại địa phương."
+    if tag == "hc_move":
+        return f"Đi tới successor tốt nhất: {note}."
+    if tag == "hc_append":
+        return "Ghi current vào path."
+    if tag == "sa_moves_init":
+        return "moves đếm số lần đổi trạng thái."
+    if tag == "sa_t_init":
+        return "Bắt đầu với t = 1."
+    if tag == "sa_T":
+        return f"Nhiệt độ T = schedule(t): {note} (giảm dần theo t)."
+    if tag == "sa_if_T0":
+        return "T = 0 → dừng." if note == "True" else "T > 0 → chạy tiếp."
+    if tag == "sa_return":
+        return f"Trả về current và số lần đổi trạng thái ({note})."
+    if tag == "sa_choice":
+        return f"Chọn ngẫu nhiên một successor: {note}."
+    if tag == "sa_delta":
+        return f"Độ chênh VALUE: {note}."
+    if tag == "sa_if_better":
+        return "Successor tốt hơn → luôn nhận." if note == "True" else "Successor không tốt hơn → nhận với xác suất exp(delta / T)."
+    if tag == "sa_if_prob":
+        r, p = note.split("→")[0].split("<")
+        ok = note.endswith("True")
+        return f"Số ngẫu nhiên {r.strip()} {'<' if ok else '≥'} exp(delta / T) = {p.strip()} → {'nhận' if ok else 'không nhận'} trạng thái xấu hơn."
+    if tag in ("sa_move1", "sa_move2"):
+        return f"Đổi trạng thái: {note}."
+    if tag in ("sa_inc1", "sa_inc2"):
+        return f"Tăng số lần đổi trạng thái: {note}."
+    if tag == "sa_t_inc":
+        return f"Sang vòng tiếp theo: {note}."
     return ""
