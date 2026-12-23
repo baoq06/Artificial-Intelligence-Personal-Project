@@ -16,10 +16,14 @@ import pygame
 
 import scaling
 import and_or_search
+import bfs_belief
 import simulated_annealing
-from problems import (PUZZLE_GOAL, PUZZLE_INIT, VACUUM_GOAL_ROOMS, VACUUM_INIT, make_puzzle_problem, make_vacuum_problem,
-                      puzzle_solvable, random_puzzle, vacuum_reachable)
-from stepper import SearchMachine, code_lines, explain, fmt_f, init_trace, node_depth, solution_costs, step_trace
+from problems import (BELIEF_INIT, MAX_PUZZLE_BELIEF, PUZZLE_GOAL, PUZZLE_INIT, VACUUM_GOAL_ROOMS, VACUUM_INIT, act_of,
+                      belief_percept, fmt_percept, make_belief_problem, make_puzzle_problem, make_vacuum_problem, percept_of,
+                      percept_of_game, puzzle_solvable, random_belief, random_puzzle,
+                      vacuum_reachable)
+from stepper import (SearchMachine, belief_code_lines, code_lines, explain, fmt_f, init_trace, node_depth,
+                     solution_costs, step_trace)
 
 
 # ##############################################################################
@@ -453,6 +457,48 @@ def draw_vacuum_state(surf, rect, state):
             scaling.circle(surf, COL["green"], (c[0], c[1] - 1), 2)
 
 
+def draw_belief_puzzle(surf, rect, belief, goal=None):
+    """Belief của 8-puzzle trên 1 thẻ: ô mà MỌI trạng thái giống nhau thì hiện số, ô còn khác nhau thì hiện "?"."""
+    if len(belief) == 1:
+        return draw_puzzle_state(surf, rect, belief[0], goal)
+    pad = max(2, rect.w // 22)
+    cell = (rect.w - pad * 4) / 3
+    fsize = max(9, int(cell * 0.62))
+    for r in range(3):
+        for c in range(3):
+            vals = {st[r][c] for st in belief}
+            cr = pygame.Rect(round(rect.x + pad + c * (cell + pad)), round(rect.y + pad + r * (cell + pad)),
+                             round(cell), round(cell))
+            if len(vals) > 1:
+                rrect(surf, (92, 66, 30), cr, 3)
+                draw_text(surf, "?", cr.center, fsize, COL["orange"], True, "center")
+            elif vals == {0}:
+                rrect(surf, (15, 19, 31), cr, 3)
+            else:
+                v = next(iter(vals))
+                rrect(surf, TILE_GOOD if goal is not None and goal[r][c] == v else TILE_BASE, cr, 3)
+                draw_text(surf, str(v), cr.center, fsize, COL["white"], True, "center")
+
+
+_VAC_ROWS = [("Dirty", "Dirty"), ("Dirty", "Clean"), ("Clean", "Dirty"), ("Clean", "Clean")]
+
+
+def draw_belief_vacuum(surf, rect, belief):
+    """Belief của Vacuum: bản đồ 8 trạng thái (cột trái: robot ở A, cột phải: ở B), trạng thái thuộc belief thì sáng."""
+    gx, gy = 4, 3
+    w, h = (rect.w - gx) / 2, (rect.h - 3 * gy) / 4
+    for ci, loc in enumerate("AB"):
+        for ri, rooms in enumerate(_VAC_ROWS):
+            on = (loc, rooms) in belief
+            x, y = rect.x + ci * (w + gx), rect.y + ri * (h + gy)
+            for k in range(2):
+                q = pygame.Rect(round(x + k * w / 2), round(y), round(w / 2 - 1), round(h))
+                col = ((176, 122, 70) if rooms[k] == "Dirty" else (46, 150, 116)) if on else (34, 40, 60)
+                rrect(surf, col, q, 3)
+                if on and "AB"[k] == loc:
+                    scaling.circle(surf, COL["white"], q.center, min(q.w, q.h) * 0.3)
+
+
 def _cost_pill(surf, rect, cost):
     label = cost if isinstance(cost, str) else f"g={cost}"
     c = pygame.Rect(0, 0, text_width(label, 10, True) + 10, 15)
@@ -476,6 +522,11 @@ def paint_card(surf, rect, game, state, goal=None, border=None, border_w=1, alph
     inner = rect.inflate(-8, -8)
     if game == "puzzle":
         draw_puzzle_state(surf, inner, state, goal)
+    elif game == "puzzle_belief":
+        draw_belief_puzzle(surf, inner, state, goal)
+    elif game == "vacuum_belief":
+        inner.h -= 4                    # chừa chỗ cho nhãn ×n ở cạnh dưới
+        draw_belief_vacuum(surf, inner, state)
     else:
         draw_vacuum_state(surf, inner, state)
     if tag:
@@ -727,6 +778,41 @@ class VacuumBoard:
                              (cx + math.cos(a) * 12, cy + 22 + math.sin(a) * 4), 2)
 
 
+# ------------------------------------------------------------------ bàn chơi khi state là belief
+class BeliefBoard:
+    """Vẽ mọi trạng thái trong belief thành lưới. real: trạng thái thật (chỉ biết khi Phát lại)."""
+
+    def __init__(self, game, w, h):
+        self.game, self.w, self.h = game, w, h
+        self.belief, self.goal, self.real = (), None, None
+
+    def set_state(self, belief, goal=None, real=None):
+        self.belief, self.goal, self.real = belief, goal, real
+
+    def draw(self, surf, origin):
+        ox, oy = origin
+        frame = pygame.Rect(ox, oy, self.w, self.h)
+        rrect(surf, (14, 18, 30), frame, 16, 1, COL["border"])
+        n = max(1, len(self.belief))
+        cols = 1 if n == 1 else 2 if n <= 4 else 4
+        rows = -(-n // cols)
+        gap, pad = 14, 14
+        cw = (self.w - 2 * pad - gap * (cols - 1)) / cols
+        ch = (self.h - 2 * pad - gap * (rows - 1)) / rows
+        if self.game == "puzzle":
+            cw = ch = min(cw, ch)
+        else:
+            cw = min(cw, 190)
+            ch = min(ch, cw * 1.1)
+        x0 = ox + (self.w - cols * cw - gap * (cols - 1)) / 2
+        y0 = oy + (self.h - rows * ch - gap * (rows - 1)) / 2
+        for i, st in enumerate(self.belief):
+            r = pygame.Rect(round(x0 + (i % cols) * (cw + gap)), round(y0 + (i // cols) * (ch + gap)), round(cw), round(ch))
+            real = self.real is not None and st == self.real
+            paint_card(surf, r, self.game, st, self.goal, COL["green"] if real else COL["border"], 3 if real else 1, 255,
+                       "THẬT" if real else None, COL["green"])
+
+
 # ##############################################################################
 # Bảng nhập đầu vào
 # ##############################################################################
@@ -760,6 +846,11 @@ class _BaseInput:
         self.buttons = [self.btn_random, self.btn_default]
         self.init_pos = (self.rect.x + 24, self.rect.y + 58)
         self.goal_pos = (self.rect.x + 24 + GRID + 52, self.rect.y + 58)
+        self.init_label = "ĐẦU VÀO (INITIAL)"
+
+    def note(self):
+        """Lưu ý không chặn việc chạy (khác warning)."""
+        return None
 
     def update(self, dt, mouse, down):
         for b in self.buttons:
@@ -772,15 +863,17 @@ class _BaseInput:
             draw_text(surf, ln, (x, y), 12, COL["muted"])
             y += 16
         w = self.warning()
+        col = COL["red"] if w else COL["orange"]
+        w = w or self.note()
         if w:
             y = self.rect.bottom - 14 - 16 * len(_wrap(w, 12, 190))
-            draw_icon(surf, "warn", (x + 8, y + 8), 13, COL["red"])
+            draw_icon(surf, "warn", (x + 8, y + 8), 13, col)
             for ln in _wrap(w, 12, 190):
-                draw_text(surf, ln, (x + 24, y), 12, COL["red"], True)
+                draw_text(surf, ln, (x + 24, y), 12, col, True)
                 y += 16
 
     def _draw_grid_labels(self, surf):
-        draw_text(surf, "ĐẦU VÀO (INITIAL)", (self.init_pos[0], self.rect.y + 38), 12, COL["muted"], True)
+        draw_text(surf, self.init_label, (self.init_pos[0], self.rect.y + 38), 12, COL["muted"], True)
         draw_text(surf, "ĐÍCH (GOAL)", (self.goal_pos[0], self.rect.y + 38), 12, COL["muted"], True)
         ax = self.init_pos[0] + GRID + 26
         scaling.line(surf, COL["muted"], (ax - 9, self.init_pos[1] + GRID // 2), (ax + 9, self.init_pos[1] + GRID // 2), 2)
@@ -996,6 +1089,181 @@ class VacuumInput(_BaseInput):
         self._hint_and_warning(surf, "Click phòng để đổi Dirty/Clean; bấm nút Robot để đặt vị trí xuất phát.")
 
 
+# ------------------------------------------------------------------ belief ban đầu (Partially Observable / Sensorless)
+class PuzzleBeliefInput(PuzzleInput):
+    """Belief 8-puzzle: tối đa MAX_PUZZLE_BELIEF trạng thái; bấm thẻ nhỏ để chọn trạng thái cần sửa ở lưới lớn."""
+    THUMB = 56
+
+    def __init__(self, rect, env):
+        self.env = env
+        self.states, self.cur = [[0] * 9], 0
+        super().__init__(rect)
+        self._default()
+        bx = self.init_pos[0] + MAX_PUZZLE_BELIEF * (self.THUMB + 8) + 6
+        by = self.rect.y + 214
+        self.btn_add = Button((bx, by, 84, 25), "+ Thêm")
+        self.btn_del = Button((bx, by + 30, 84, 25), "− Bỏ")
+        self.buttons += [self.btn_add, self.btn_del]
+
+    # `init` của PuzzleInput = trạng thái đang được chọn để sửa
+    @property
+    def init(self):
+        return self.states[self.cur]
+
+    @init.setter
+    def init(self, flat):
+        self.states[self.cur] = flat
+
+    def _default(self):
+        self.states = [[v for row in st for v in row] for st in BELIEF_INIT[("puzzle", self.env)]]
+        self.goal = [v for row in PUZZLE_GOAL for v in row]
+        self.cur, self.sel = 0, None
+
+    def initial_state(self):
+        return bfs_belief.make_belief([self._tuple(f) for f in self.states])
+
+    def _bad(self):
+        """Số thứ tự các trạng thái không giải được."""
+        return [i + 1 for i, f in enumerate(self.states) if not puzzle_solvable(self._tuple(f), self.goal_state())]
+
+    def warning(self):
+        bad = self._bad()
+        if self.env == "sensorless" and bad:
+            return f"Trạng thái {', '.join(map(str, bad))} không giải được: không thể đưa mọi trạng thái về goal."
+        if len(bad) == len(self.states):
+            return "Không trạng thái nào trong belief giải được."
+        return None
+
+    def note(self):
+        bad = self._bad()
+        if bad:
+            return f"Trạng thái {', '.join(map(str, bad))} không giải được: nếu đó là trạng thái thật thì không tới goal."
+        return None
+
+    def _thumb(self, i):
+        return pygame.Rect(self.init_pos[0] + i * (self.THUMB + 8), self.rect.y + 214, self.THUMB, self.THUMB)
+
+    def update(self, dt, mouse, down):
+        self.btn_add.enabled = len(self.states) < MAX_PUZZLE_BELIEF
+        self.btn_del.enabled = len(self.states) > 1
+        super().update(dt, mouse, down)
+
+    def click(self, pos):
+        if self.btn_random.hit(pos):
+            b = random_belief("puzzle", self.goal_state(), self.env)
+            self.states, self.cur, self.sel, self.changed = [[v for row in st for v in row] for st in b], 0, None, True
+            return True
+        if self.btn_default.hit(pos):
+            self._default()
+            self.changed = True
+            return True
+        if self.btn_add.hit(pos):
+            # trạng thái mới = trạng thái đang chọn sau 1 nước đi (luôn giải được nếu trạng thái gốc giải được)
+            have = {self._tuple(f) for f in self.states}
+            for base in [self.init] + self.states:
+                st = self._tuple(base)
+                new = next((n for n in (bfs_belief.result_puzzle(st, a) for a in bfs_belief.actions_puzzle(st))
+                            if n not in have), None)
+                if new:
+                    self.states.append([v for row in new for v in row])
+                    self.cur, self.sel, self.changed = len(self.states) - 1, None, True
+                    break
+            return True
+        if self.btn_del.hit(pos):
+            self.states.pop(self.cur)
+            self.cur, self.sel, self.changed = min(self.cur, len(self.states) - 1), None, True
+            return True
+        for i in range(len(self.states)):
+            if self._thumb(i).collidepoint(pos):
+                self.cur, self.sel = i, None
+                return True
+        return super().click(pos)
+
+    def draw(self, surf, dt, mouse):
+        self.init_label = f"BELIEF: TRẠNG THÁI {self.cur + 1}/{len(self.states)}"
+        super().draw(surf, dt, mouse)
+        bad = self._bad()
+        for i in range(MAX_PUZZLE_BELIEF):
+            r = self._thumb(i)
+            if i >= len(self.states):
+                rrect(surf, (17, 21, 34), r, 9, 1, COL["border"])
+                continue
+            on = i == self.cur
+            col = COL["orange"] if on else COL["red"] if i + 1 in bad else COL["border"]
+            paint_card(surf, r, "puzzle", self._tuple(self.states[i]), self.goal_state(), col, 2 if on else 1)
+
+
+class VacuumBeliefInput(VacuumInput):
+    """Belief Vacuum: bật / tắt từng trạng thái trong 8 trạng thái có thể."""
+
+    def __init__(self, rect, env):
+        self.env = env
+        super().__init__(rect)
+        self.init_label = "BELIEF BAN ĐẦU"
+        self.all = [(loc, rooms) for rooms in _VAC_ROWS for loc in "AB"]        # cột trái: robot ở A, phải: ở B
+        self.on = set(BELIEF_INIT[("vacuum", env)])
+
+    def initial_state(self):
+        return bfs_belief.make_belief(self.on)
+
+    def warning(self):
+        ok = [vacuum_reachable(st, self.goal_state()) for st in self.on]
+        if self.env == "sensorless" and not all(ok):
+            return "Có trạng thái không đạt được goal: robot không làm bẩn lại phòng đã Clean."
+        if not any(ok):
+            return "Không trạng thái nào trong belief đạt được goal."
+        return None
+
+    def note(self):
+        if not all(vacuum_reachable(st, self.goal_state()) for st in self.on):
+            return "Có trạng thái không đạt được goal: nếu đó là trạng thái thật thì không tới goal."
+        return None
+
+    def _card(self, i):
+        w, h, g = 68, 46, 6
+        return pygame.Rect(self.init_pos[0] + (i % 2) * (w + g), self.init_pos[1] + (i // 2) * (h + g), w, h)
+
+    def click(self, pos):
+        if self.btn_random.hit(pos):
+            self.on, self.changed = set(random_belief("vacuum", self.goal_state(), self.env)), True
+            return True
+        if self.btn_default.hit(pos):
+            self.on, self.goal, self.changed = set(BELIEF_INIT[("vacuum", self.env)]), list(VACUUM_GOAL_ROOMS), True
+            return True
+        for i, st in enumerate(self.all):
+            if self._card(i).collidepoint(pos):
+                if st not in self.on:
+                    self.on.add(st)
+                    self.changed = True
+                elif len(self.on) > 1:              # belief không được rỗng
+                    self.on.discard(st)
+                    self.changed = True
+                return True
+        for i in range(2):
+            if self._room_rect("goal", i).collidepoint(pos):
+                self.goal[i] = "Clean" if self.goal[i] == "Dirty" else "Dirty"
+                self.changed = True
+                return True
+        return False
+
+    def draw(self, surf, dt, mouse):
+        draw_panel(surf, self.rect, "Đầu vào", COL["orange"], subtitle=f"belief ban đầu: {len(self.on)} trạng thái")
+        self._draw_grid_labels(surf)
+        for i, st in enumerate(self.all):
+            r, on = self._card(i), st in self.on
+            hv = r.collidepoint(mouse)
+            paint_card(surf, r, "vacuum", st, None, COL["accent"] if on or hv else COL["border"], 2 if on else 1,
+                       255 if on else 120 if hv else 70)
+        for i in range(2):
+            g = self._room_rect("goal", i)
+            hg = self.hov[("g", i)] = approach(self.hov.get(("g", i), 0.0), 1.0 if g.collidepoint(mouse) else 0.0, dt, 16)
+            self._draw_room(surf, g, "AB"[i], self.goal[i] == "Dirty", hg)
+        draw_text(surf, "(vị trí robot: bất kỳ)", (self.goal_pos[0], self.goal_pos[1] + self.BOX + 12), 11, COL["muted"])
+        for b in self.buttons:
+            b.draw(surf)
+        self._hint_and_warning(surf, "Click từng thẻ để thêm / bỏ trạng thái mà robot cho là có thể. Click phòng ở ĐÍCH để đổi.")
+
+
 # ##############################################################################
 # Bảng Code: tô màu cú pháp, highlight dòng đang chạy
 # ##############################################################################
@@ -1049,6 +1317,7 @@ class CodeView:
         self.top_t = 0.0
         self.last_active = None
         self.title = ""
+        self.pin_note = False
         self._tok_cache = {}
 
     @property
@@ -1064,6 +1333,8 @@ class CodeView:
                 self.tag_idx.setdefault(tag, []).append(i)
         self._tok_cache = {}
         self.last_active = None
+        mx = max(0, len(lines) - self.visible)      # code mới ngắn hơn: không để vị trí cuộn vượt cuối
+        self.top, self.top_t = min(self.top, mx), min(self.top_t, mx)
 
     def set_trace(self, trace, animate=True, per_line=0.07, start=0, end=None):
         """Highlight dòng trace[end]. animate=True: chạy highlight lần lượt từ trace[start] tới trace[end]."""
@@ -1195,6 +1466,8 @@ class CodeView:
             if i in active and note and i == min(active):
                 nw = text_width(note, 12, True) + 16
                 nx = max(x + 14, self.area.right - nw - 10)
+                if self.pin_note:               # code belief thụt sâu hơn: đè lên cuối dòng chứ không để bị cắt
+                    nx = self.area.right - nw - 10
                 pill = pygame.Rect(nx, row.y + 1, nw, self.LINE_H - 2)
                 rrect(surf, mix((13, 16, 27), hcol, 0.45), pill, 8)
                 draw_text(surf, note, pill.center, 12, COL["white"], True, "center")
@@ -1248,6 +1521,10 @@ GAMES = [("puzzle", "8-Puzzle"), ("vacuum", "Vacuum Robot")]
 ALGOS = [("BFS", "BFS"), ("DFS", "DFS"), ("UCS", "UCS"), ("DLS", "DLS"), ("IDS", "IDS"), ("GBFS", "GBFS"),
          ("A*", "A*"), ("RBFS", "RBFS"), ("HC", "Hill Climbing"), ("SA", "Sim. Annealing"), ("LBS", "Local Beam"),
          ("AO", "AND-OR")]
+ENVS = [("full", "Fully Observable"), ("partial", "Partially Observable"), ("sensorless", "Sensorless")]
+ENV_NAMES = dict(ENVS)
+# Belief state: nút "Kết quả" tự tạm dừng sau chừng này bước / giây (không gian belief có thể rất lớn)
+BELIEF_MAX_STEPS, BELIEF_MAX_SECONDS = 20000, 20.0
 ALGO_NAMES = {k: n for k, n in ALGOS}
 ALGO_NAMES.update(SA="Simulated Annealing", LBS="Local Beam Search", AO="AND-OR Search")
 # DLS: giới hạn độ sâu mặc định cho từng trò (giống phần chạy thử của notebook Buoi7)
@@ -1302,13 +1579,16 @@ class App:
         self.dt = 1 / 60
         self.game = "puzzle"
         self.algo = "BFS"
+        self.env = "full"          # full | partial | sensorless (2 môi trường sau: state là belief)
 
         # ---- header
         # Thêm trò chơi / thuật toán mới: chỉ cần thêm vào 2 danh sách này (id, tên hiển thị)
         self.game_list = GAMES
         self.algo_list = ALGOS
-        self.dd_game = Dropdown((330, HEADER_H - 40, 330, 40), [n for _, n in GAMES], 0)
-        self.dd_algo = Dropdown((690, HEADER_H - 40, 200, 40), [n for _, n in ALGOS], 0)
+        self.dd_game = Dropdown((262, HEADER_H - 40, 186, 40), [n for _, n in GAMES], 0)
+        self.dd_env = Dropdown((464, HEADER_H - 40, 222, 40), [n for _, n in ENVS], 0)
+        self.dd_algo = Dropdown((702, HEADER_H - 40, 188, 40), [n for _, n in ALGOS], 0)
+        self.dropdowns = (self.dd_game, self.dd_env, self.dd_algo)
 
         # ---- điều khiển
         by = BOARD_RECT.bottom - 58
@@ -1334,9 +1614,18 @@ class App:
         self.btn_lim_plus = Button((0, 0, 26, 22), "+")
 
         # ---- đầu vào / bàn / danh sách / code
-        self.inputs = {"puzzle": PuzzleInput(INPUT_RECT), "vacuum": VacuumInput(INPUT_RECT)}
+        self.inputs = {("puzzle", "full"): PuzzleInput(INPUT_RECT), ("vacuum", "full"): VacuumInput(INPUT_RECT)}
+        for env in ("partial", "sensorless"):
+            self.inputs[("puzzle", env)] = PuzzleBeliefInput(INPUT_RECT, env)
+            self.inputs[("vacuum", env)] = VacuumBeliefInput(INPUT_RECT, env)
         self.pboard = PuzzleBoard()
         self.vboard = VacuumBoard()
+        self.bboards = {"puzzle": BeliefBoard("puzzle", self.pboard.size, self.pboard.size),
+                        "vacuum": BeliefBoard("vacuum", self.vboard.width, self.vboard.ROOM_H)}
+        self.fast_from = (0, 0.0)           # (bước, thời điểm) lúc bấm "Kết quả"
+        self.paused_big = False             # đã tự tạm dừng vì không gian belief quá lớn
+        self.play_real, self.play_msg, self.play_case = None, None, 0
+        self._mouse, self._hover = (-1, -1), None
         self.front_list = CardList(FRONT_RECT, COL["orange"])
         self.empty_list = CardList(EMPTY_RECT, COL["gray"])
         self.path_list = CardList(PATH_RECT, COL["green"], cw=64, ch=86, gap=12, top=80)
@@ -1357,7 +1646,16 @@ class App:
     # ------------------------------------------------------------ trạng thái
     @property
     def inp(self):
-        return self.inputs[self.game]
+        return self.inputs[(self.game, self.env)]
+
+    @property
+    def is_belief(self):
+        return self.env != "full"
+
+    @property
+    def card_game(self):
+        """Kiểu thẻ để vẽ: trạng thái vật lý hoặc belief."""
+        return self.game + ("_belief" if self.is_belief else "")
 
     @property
     def blocked(self):
@@ -1389,20 +1687,30 @@ class App:
     def rebuild(self, snap=False):
         inp = self.inp
         init, goal = inp.initial_state(), inp.goal_state()
-        if self.game == "puzzle":
+        if self.is_belief:
+            self.problem = make_belief_problem(self.game, init, goal, self.env)
+        elif self.game == "puzzle":
             self.problem = make_puzzle_problem(init, goal)
         else:
             self.problem = make_vacuum_problem(init, goal)
         self.machine = SearchMachine(self.problem, self.algo, tracer=step_trace, limit=self.limit)
         self.auto = False
         self.fast = False
-        self.play_states = None
+        self.paused_big = False
+        self.play_states, self.play_real, self.play_msg, self.play_case = None, None, None, 0
         self.step_age = 10.0
         self.front_list.reset_scroll()
         self.empty_list.reset_scroll()
         self.path_list.reset_scroll()
         title = f"{ALGO_NAMES[self.algo]} · {GAME_NAMES[self.game]}" + (f" · limit = {self.limit}" if self.is_dls else "")
-        self.code.set_code(code_lines(self.algo, self.game, init, goal, self.limit), title)
+        if self.is_belief:
+            title += " · belief"
+            lines = ([("# AND-OR Search chỉ dùng cho Vacuum Robot.", None)] if self.algo_warning() else
+                     belief_code_lines(self.algo, self.game, self.env, init, goal, self.limit))
+        else:
+            lines = code_lines(self.algo, self.game, init, goal, self.limit)
+        self.code.pin_note = self.is_belief
+        self.code.set_code(lines, title)
         self.code.set_trace(init_trace(self.algo, self.machine.found is not None, self.limit), animate=True,
                             per_line=CODE_LINE_TIME)
         self._sync_board(snap)
@@ -1419,7 +1727,10 @@ class App:
     def _sync_board(self, snap=False):
         st = self.display_state()
         node = self.display_node() if self.play_states is None else None
-        if self.game == "puzzle":
+        if self.is_belief:
+            real = self.play_real[self.play_idx] if self.play_real else None
+            self.bboards[self.game].set_state(st, self.inp.goal_state() if self.game == "puzzle" else None, real)
+        elif self.game == "puzzle":
             self.pboard.set_state(st, self.inp.goal_state(), snap)
         else:
             self.vboard.set_state(st, node, snap)
@@ -1435,7 +1746,9 @@ class App:
         self.front_list.reset_scroll()
         self.empty_list.reset_scroll()
         self.path_list.reset_scroll()
-        self.play_states = None
+        self.play_states = self.play_real = self.play_msg = None
+        if not self.fast:
+            self.paused_big = False
         self._sync_board()
         st, i = m.active_pos()
         if st is None:
@@ -1491,6 +1804,11 @@ class App:
             return 1, simulated_annealing.schedule(1)
         return st.costs["t"], st.costs["T"]
 
+    def paint(self, surf, rect, state, *args, **kw):
+        paint_card(surf, rect, self.card_game, state, *args, **kw)
+        if self.is_belief and rect.collidepoint(self._mouse) and surf.get_clip().collidepoint(self._mouse):
+            self._hover = (rect, state)
+
     @property
     def cur_limit(self):
         """Giới hạn đang chạy: DLS = limit đã chọn; IDS = limit của lần lặp hiện tại; RBFS = f_limit của lời gọi."""
@@ -1506,7 +1824,15 @@ class App:
         return self.problem.heuristic(node.state)
 
     def card_tag(self, node):
-        """Nhãn nhỏ dưới thẻ node: g (UCS), h (GBFS), f = g + h (A*)."""
+        """Nhãn nhỏ dưới thẻ node; belief thì kèm số trạng thái (×n)."""
+        tag = self._card_tag(node)
+        if not self.is_belief:
+            return tag
+        n = f"×{len(node.state)}"
+        return n if tag is None else f"{n} · " + (tag if isinstance(tag, str) else f"g={tag}")
+
+    def _card_tag(self, node):
+        """g (UCS), h (GBFS), f = g + h (A*), VALUE (tìm kiếm cục bộ)."""
         if self.algo == "UCS":
             return node.path_cost
         if self.algo == "GBFS":
@@ -1525,12 +1851,24 @@ class App:
         return "—" if fv is None else fmt_f(fv)
 
     @property
+    def param_spec(self):
+        """(tên, các giá trị, mặc định theo trò) của tham số; belief có mặc định riêng và AND-OR có thêm mô hình."""
+        spec = PARAMS.get(self.algo)
+        if spec is None or not self.is_belief:
+            return spec
+        if self.algo == "AO":
+            return spec[0], ["deterministic"] + spec[1], {"puzzle": "deterministic", "vacuum": "deterministic"}
+        if self.algo == "DLS":
+            return spec[0], spec[1], {"puzzle": 2, "vacuum": 2 if self.env == "partial" else 4}
+        return spec[0], spec[1], {"puzzle": 4, "vacuum": 2}
+
+    @property
     def param(self):
         """Tham số của thuật toán hiện tại (DLS: limit, Local Beam: k, AND-OR: mô hình results), None nếu không có."""
-        spec = PARAMS.get(self.algo)
+        spec = self.param_spec
         if spec is None:
             return None
-        return self.params.setdefault((self.algo, self.game), spec[2][self.game])
+        return self.params.setdefault((self.algo, self.game, self.env), spec[2][self.game])
 
     @property
     def limit(self):
@@ -1538,17 +1876,17 @@ class App:
         return self.param
 
     def param_index(self):
-        return PARAMS[self.algo][1].index(self.param)
+        return self.param_spec[1].index(self.param)
 
     def set_param(self, step):
         """Tăng / giảm tham số 1 nấc (nút − / + hoặc phím - / +)."""
-        spec = PARAMS.get(self.algo)
+        spec = self.param_spec
         if spec is None:
             return
         values = spec[1]
         i = int(clamp(self.param_index() + step, 0, len(values) - 1))
         if values[i] != self.param:
-            self.params[(self.algo, self.game)] = values[i]
+            self.params[(self.algo, self.game, self.env)] = values[i]
             self.rebuild()
 
     @property
@@ -1558,6 +1896,10 @@ class App:
         return self.is_dls and m.exhausted and bool(m.history) and m.history[-1].result == "cutoff"
 
     def _print_state_lines(self, st):
+        if self.is_belief:                      # giống print_belief của notebook Buoi12
+            if self.game == "puzzle":
+                return ["   ".join("[" + " ".join(map(str, x[i])) + "]" for x in st) for i in range(3)]
+            return [f"  Current position: Room {loc} | Room A: {ra} | Room B: {rb}" for loc, (ra, rb) in st]
         if self.game == "puzzle":
             return ["[" + " ".join(map(str, row)) + "]" for row in st]
         loc, (ra, rb) = st
@@ -1619,8 +1961,38 @@ class App:
         except (OSError, ValueError, UnicodeError):
             pass
 
+    def print_belief_path(self):
+        """Đường đi trên belief: giống print_path của notebook Buoi12."""
+        m = self.machine
+        total = f", total cost = {m.found.path_cost}" if self.has_cost else ""
+        out = [f"\n===== {ALGO_NAMES[self.algo]} - {GAME_NAMES[self.game]} - {ENV_NAMES[self.env]}{total} ====="]
+        acts = m.path_actions()
+        for i, st in enumerate(m.path_states()):
+            if i == 0:
+                out.append(f"Step {i}: initial belief ({len(st)} states)")
+            elif percept_of(acts[i - 1]) is None:
+                out.append(f"Step {i}: {acts[i - 1]} ({len(st)} states)")
+            else:
+                out.append(f"Step {i}: {act_of(acts[i - 1])}, percept = {percept_of(acts[i - 1])} ({len(st)} states)")
+            out += self._print_state_lines(st) + [""]
+        out.append(f"Actions: {[str(act_of(a)) for a in acts]}")
+        self._print("\n".join(out))
+
+    @staticmethod
+    def _print(text):
+        try:
+            print(text, flush=True)
+        except (OSError, ValueError, UnicodeError):
+            pass      # không có terminal (vd. chạy bằng pythonw) thì bỏ qua
+
     def print_path(self):
         """In đường đi ra terminal giống output của notebook."""
+        if self.is_belief and self.algo == "AO":
+            lines = self.plan_lines(self.machine.history[-1].result)
+            return self._print(f"\n===== {ALGO_NAMES[self.algo]} - {GAME_NAMES[self.game]} - {ENV_NAMES[self.env]} =====\n"
+                               + ("\n".join("    " * ind + t for ind, t, _ in lines) if lines else "No solution"))
+        if self.is_belief and self.algo not in ("LBS", "HC", "SA"):
+            return self.print_belief_path()
         if self.algo in ("LBS", "AO"):
             return self.print_b11()
         if self.is_local:
@@ -1694,6 +2066,7 @@ class App:
             return
         self.auto = False
         self.fast = True
+        self.fast_from = (self.machine.cursor, time.perf_counter())
 
     def finish_now(self):
         """Chạy thẳng tới kết quả trong 1 lần (dùng cho test)."""
@@ -1723,8 +2096,50 @@ class App:
             plan = branches[state]
         return states
 
+    def belief_replay(self):
+        """Belief: lần lượt cho mỗi trạng thái trong belief đầu làm trạng thái THẬT rồi chạy đường đi / kế hoạch.
+        Partially observable: percept thật khác percept trong đường đi thì kế hoạch hỏng, dừng ở đó."""
+        m, q = self.machine, self.problem.q
+        ao = self.algo == "AO"
+        steps = m.path_states()
+        start = steps[0]
+        idx = self.play_case % len(start)
+        self.play_case += 1
+        real, beliefs, reals = start[idx], [start], [start[idx]]
+        name = f"Trạng thái thật {idx + 1}/{len(start)}"
+        fail = None
+        if ao:
+            plan, rng = m.history[-1].result, random.Random(24110080 + self.play_case)
+            while plan != []:
+                action, branches = plan
+                real = rng.choice(m.strategy.results0(real, action)) if action in q.actions(real) else real
+                nb = next(b for b in branches if real in b and (q.percept is None or q.percept(b[0]) == q.percept(real)))
+                beliefs.append(nb)
+                reals.append(real)
+                plan = branches[nb]
+        else:
+            for b, a in zip(steps[1:], m.path_actions()):
+                before, act, want = beliefs[-1], act_of(a), percept_of(a)
+                if act in q.actions(real):
+                    real = q.result(real, act)
+                reals.append(real)
+                if want is not None and q.percept(real) != want:
+                    beliefs.append(bfs_belief.update(q, bfs_belief.predict(q, before, act), q.percept(real)))
+                    fail = (f"{name}: sau {act} nhận percept {fmt_percept(q.percept(real))}, khác {fmt_percept(want)} "
+                            "trong đường đi. Đường đi này không dùng được cho trạng thái thật này.")
+                    break
+                beliefs.append(b)
+        self.play_real = reals
+        self.play_msg = (fail is None, fail or f"{name}: chạy đúng và tới goal.")
+        return beliefs
+
     def start_replay(self):
         if self.machine.found is None:
+            return
+        if self.is_belief:
+            self.play_states = self.belief_replay()
+            self.play_idx, self.play_t, self.auto = 0, 0.0, False
+            self._sync_board()
             return
         self.play_states = self.ao_run() if self.algo == "AO" else self.machine.path_states()
         self.play_idx = 0
@@ -1739,6 +2154,12 @@ class App:
         if g != self.game:
             self.game = g
             self.dd_game.selected = [k for k, _ in self.game_list].index(g)
+            self.rebuild(snap=True)
+
+    def set_env(self, e):
+        if e != self.env:
+            self.env = e
+            self.dd_env.selected = [k for k, _ in ENVS].index(e)
             self.rebuild(snap=True)
 
     def set_algo(self, a):
@@ -1815,7 +2236,8 @@ class App:
         elif ev.key == pygame.K_SPACE:
             self.toggle_auto()
         elif ev.key == pygame.K_ESCAPE:
-            self.dd_game.open = self.dd_algo.open = False
+            for dd in self.dropdowns:
+                dd.open = False
         elif ev.key == pygame.K_r:
             self.rebuild()
         elif self.algo in PARAMS and (ev.key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS) or ev.unicode == "+"):
@@ -1842,11 +2264,15 @@ class App:
 
     def click(self, pos):
         # dropdown: khi đang mở thì chiếm sự kiện click trước
-        for dd, other, setter, lst in ((self.dd_game, self.dd_algo, self.set_game, self.game_list),
-                                       (self.dd_algo, self.dd_game, self.set_algo, self.algo_list)):
+        menus = [(self.dd_game, self.set_game, self.game_list), (self.dd_env, self.set_env, ENVS),
+                 (self.dd_algo, self.set_algo, self.algo_list)]
+        menus.sort(key=lambda t: not t[0].open)         # menu đang mở nằm trên cùng nên nhận click trước
+        for dd, setter, lst in menus:
             consumed, idx = dd.click(pos)
             if dd.open:
-                other.open = False
+                for other in self.dropdowns:
+                    if other is not dd:
+                        other.open = False
             if idx is not None:
                 setter(lst[idx][0])
             if consumed:
@@ -1907,13 +2333,17 @@ class App:
 
         if self.fast:
             t0 = time.perf_counter()
+            batch = 1 if self.is_belief else 64
             while m.can_next() and time.perf_counter() - t0 < 0.03:
-                for _ in range(64):
+                for _ in range(batch):
                     if not m.next():
                         break
             self.stepped(animate=False)
             if not m.can_next():
                 self.fast = False
+            elif self.is_belief and (m.cursor - self.fast_from[0] >= BELIEF_MAX_STEPS
+                                     or time.perf_counter() - self.fast_from[1] >= BELIEF_MAX_SECONDS):
+                self.fast, self.paused_big = False, True
 
         if self.play_states is not None:
             self.play_t += dt
@@ -1935,7 +2365,8 @@ class App:
         self.btn_auto.icon = "pause" if self.auto else "play"
         self.btn_auto.kind = "danger" if self.auto else "success"
         found = m.found is not None
-        self.btn_replay.visible = found and self.play_states is None
+        replaying = self.play_states is not None and self.play_idx < len(self.play_states) - 1
+        self.btn_replay.visible = found and not replaying
         self.btn_path.visible = found
         ix, iw = self.info_x(), self.info_w()
         half = (iw - 8) // 2
@@ -1945,20 +2376,20 @@ class App:
         for b in self.controls:
             b.update(dt, mouse, down)
         chip = self._chip_rect()
-        slot = 66 if self.algo == "AO" else 30          # chỗ hiện giá trị giữa 2 nút
+        slot = (94 if self.is_belief else 66) if self.algo == "AO" else 30          # chỗ hiện giá trị giữa 2 nút
         self.btn_lim_plus.rect = pygame.Rect(chip.right - 14 - 26, chip.y + 26, 26, 22)
         self.btn_lim_minus.rect = pygame.Rect(chip.right - 14 - 26 - 8 - slot - 8 - 26, chip.y + 26, 26, 22)
         has_param = self.algo in PARAMS
         self.btn_lim_minus.visible = self.btn_lim_plus.visible = has_param
         if has_param:
-            n = len(PARAMS[self.algo][1])
+            n = len(self.param_spec[1])
             self.btn_lim_minus.enabled = self.param_index() > 0
             self.btn_lim_plus.enabled = self.param_index() < n - 1
         self.btn_lim_minus.update(dt, mouse, down)
         self.btn_lim_plus.update(dt, mouse, down)
         self.slider.update(dt, mouse)
-        self.dd_game.update(dt, mouse)
-        self.dd_algo.update(dt, mouse)
+        for dd in self.dropdowns:
+            dd.update(dt, mouse)
 
         (self.pboard if self.game == "puzzle" else self.vboard).update(dt)
         self.front_list.update(dt)
@@ -1982,6 +2413,7 @@ class App:
         s = self.page
         mouse = self.to_page(mouse)
         s.fill(COL["bg"])
+        self._mouse, self._hover = mouse, None
         self.draw_header(s)
         self.draw_board_panel(s)
         self.code.draw(s)
@@ -1990,8 +2422,10 @@ class App:
         self.inp.draw(s, self.dt, mouse)
         self.draw_path_panel(s)
         # danh sách thả xuống vẽ sau cùng để nằm trên mọi thành phần
-        self.dd_game.draw_list(s)
-        self.dd_algo.draw_list(s)
+        if not any(dd.open for dd in self.dropdowns):
+            self.draw_belief_tip(s)
+        for dd in self.dropdowns:
+            dd.draw_list(s)
 
         sy = int(round(self.scroll))
         self.screen.blit(s, (0, 0), pygame.Rect(0, sy, W, self.view_h))
@@ -2003,6 +2437,29 @@ class App:
             hot = self.sb_drag is not None or pygame.Rect(W, 0, SB_W, self.view_h).collidepoint(
                 self.mouse_fn())
             rrect(self.screen, mix(COL["panel3"], COL["accent"], 0.9 if hot else 0.5), thumb, 3)
+
+    def draw_belief_tip(self, s):
+        """Rê chuột lên thẻ belief: hiện đủ các trạng thái trong belief đó."""
+        if self._hover is None:
+            return
+        rect, belief = self._hover
+        n = len(belief)
+        cols = min(4, n)
+        rows = -(-n // cols)
+        cw, gap = 62, 8
+        w, h = max(cols * (cw + gap) + 16, 130), rows * (cw + gap) + 38
+        x = clamp(rect.centerx - w / 2, 8, W - w - 8)
+        y = rect.y - h - 10
+        if y < self.scroll + 4:
+            y = rect.bottom + 14
+        box = pygame.Rect(round(x), round(y), round(w), round(h))
+        shadow(s, box, 12, 12, 120, (0, 5))
+        rrect(s, (24, 29, 46), box, 12, 1, COL["accent"])
+        draw_text(s, f"Belief: {n} trạng thái", (box.x + 12, box.y + 8), 12, COL["text"], True)
+        gl = self.inp.goal_state() if self.game == "puzzle" else None
+        for i, st in enumerate(belief):
+            r = pygame.Rect(box.x + 12 + (i % cols) * (cw + gap), box.y + 30 + (i // cols) * (cw + gap), cw, cw)
+            paint_card(s, r, self.game, st, gl)
 
     def draw_header(self, s):
         # logo + tên + MSSV (góc trái trên)
@@ -2017,9 +2474,10 @@ class App:
         draw_text(s, f"MSSV: {STUDENT_ID}", (90, 49), 16, COL["accent"], True)
 
         draw_text(s, "TRÒ CHƠI", (self.dd_game.rect.x + 4, GAP), 11, COL["muted"], True)
+        draw_text(s, "MÔI TRƯỜNG", (self.dd_env.rect.x + 4, GAP), 11, COL["muted"], True)
         draw_text(s, "THUẬT TOÁN", (self.dd_algo.rect.x + 4, GAP), 11, COL["muted"], True)
-        self.dd_game.draw(s)
-        self.dd_algo.draw(s)
+        for dd in self.dropdowns:
+            dd.draw(s)
 
         # chip mô tả cấu trúc dữ liệu
         txt, sub = {"BFS": ("Queue · FIFO", "Duyệt theo chiều rộng"),
@@ -2069,11 +2527,27 @@ class App:
     def _chip_rect(self):
         return pygame.Rect(W - GAP - 300, HEADER_H - 52, 300, 52)
 
+    def belief_caption(self):
+        """Dòng phụ của Bàn chơi: số trạng thái trong belief + percept vừa nhận."""
+        if not self.is_belief:
+            return None
+        st = self.display_state()
+        text = f"belief: {len(st)} trạng thái"
+        if self.env == "partial":
+            pc = belief_percept(percept_of_game(self.game), (self.play_real[self.play_idx],) if self.play_real else st)
+            text += f" · percept {fmt_percept(pc)}" if pc else " · chưa nhận percept"
+        else:
+            text += " · không có percept"
+        return text
+
     def draw_board_panel(self, s):
         m = self.machine
-        draw_panel(s, BOARD_RECT, "Bàn chơi", COL["accent"],
+        draw_panel(s, BOARD_RECT, "Bàn chơi", COL["accent"], subtitle=self.belief_caption(),
                    badge="8-Puzzle" if self.game == "puzzle" else "Vacuum Robot")
-        if self.game == "puzzle":
+        if self.is_belief:
+            self.bboards[self.game].draw(s, (BOARD_RECT.x + (36 if self.game == "puzzle" else 28),
+                                             BOARD_RECT.y + (50 if self.game == "puzzle" else 52)))
+        elif self.game == "puzzle":
             self.pboard.draw(s, (BOARD_RECT.x + 36, BOARD_RECT.y + 50))
         else:
             self.vboard.draw(s, (BOARD_RECT.x + 28, BOARD_RECT.y + 52))
@@ -2090,12 +2564,12 @@ class App:
             draw_text(s, "(robot ở đâu cũng được)", (gr.right + 10, gr.centery), 11, COL["muted"], False, "midleft")
 
         node = self.display_node()
-        act = node.action if node and node.action else "—"
+        act = act_of(node.action) if node and node.action else "—"
         if self.is_ucs and node:
             act = (f"{act} (+{node.path_cost - node.parent.path_cost}) · g={node.path_cost}" if node.parent
                    else f"— · g={node.path_cost}")
         if self.algo in ("DLS", "IDS") and node:
-            act = f"{act} · depth {node.depth}/{self.cur_limit}"
+            act = f"{act} · depth {node_depth(node)}/{self.cur_limit}"
         if self.algo == "RBFS" and node:
             act = f"{act} · f={self.rbfs_f(node)} · f_limit={fmt_f(self.cur_limit)}"
         elif (self.is_local or self.algo == "LBS") and node:
@@ -2126,8 +2600,14 @@ class App:
             text, color, icon = "Đầu vào không hợp lệ", COL["red"], "warn"
         elif self.fast:
             text, color, icon = f"Đang chạy nhanh… {m.cursor} bước", COL["accent"], "skip"
+        elif self.play_msg is not None and self.play_idx == len(self.play_states) - 1:
+            ok = self.play_msg[0]
+            text, color, icon = (("Tới goal", COL["green"], "check") if ok else
+                                 ("Percept khác dự đoán", COL["orange"], "warn"))
         elif self.play_states is not None:
             text, color, icon = f"Phát lại {self.play_idx}/{len(self.play_states) - 1}", COL["accent"], "play"
+        elif self.paused_big:
+            text, color, icon = f"Tạm dừng · {m.cursor} bước", COL["orange"], "pause"
         elif m.found is not None:
             text, color, icon = f"Tìm thấy goal · {len(m.path_actions())} bước", COL["green"], "check"
             if self.has_cost:
@@ -2138,7 +2618,7 @@ class App:
                 text = "Reached goal · " + (f"{len(m.path_actions())} bước" if self.algo == "HC"
                                             else f"{len(m.explored) - 1} moves")
             elif self.algo == "LBS":
-                text = f"Reached goal · {len(m.path_actions())} bước từ trạng thái ngẫu nhiên"
+                text = f"Reached goal · {len(m.path_actions())} bước" + ("" if self.is_belief else " từ trạng thái ngẫu nhiên")
             elif self.algo == "AO":
                 text = "Tìm được kế hoạch"
         elif self.dls_cutoff:
@@ -2188,7 +2668,7 @@ class App:
         x = card.right + 16
         tw = R.right - 16 - x
         if node is None:
-            paint_card(s, card, self.game, self.problem.initial_state, gl, COL["accent"], 2, alpha=140)
+            self.paint(s, card, self.problem.initial_state, gl, COL["accent"], 2, alpha=140)
             draw_text(s, "Chưa bắt đầu", (x, card.y), 16, COL["text"], True)
             draw_text(s, "Root đang nằm", (x, card.y + 26), 13, COL["muted"])
             draw_text(s, "trong Frontier.", (x, card.y + 44), 13, COL["muted"])
@@ -2197,15 +2677,19 @@ class App:
             child_goal = self.algo == "BFS" and m.found is not None and m.found is not node   # BFS: goal là node con
             is_goal = m.found is node                                     # DFS / root là goal
             fade = int(120 + 135 * min(1, self.node_age / 0.3))
-            paint_card(s, card, self.game, node.state, gl, COL["green"] if is_goal else COL["accent"], 2, alpha=fade)
+            self.paint(s, card, node.state, gl, COL["green"] if is_goal else COL["accent"], 2, alpha=fade)
             tr = draw_text(s, f"{'Lời gọi' if self.is_rec else 'Vòng lặp'} {m.iteration}", (x, card.y), 17,
                            COL["green"] if is_goal else COL["text"], True)
             if is_goal:
                 pg = pygame.Rect(tr.right + 8, tr.y + 3, 48, 20)
                 rrect(s, COL["green"], pg, 10)
                 draw_text(s, "GOAL", pg.center, 11, COL["white"], True, "center")
-            draw_text(s, f"Hành động: {node.action or '— (root)'}", (x, card.y + 28), 13, COL["muted"])
-            draw_text(s, f"Độ sâu: {node_depth(node)}", (x, card.y + 47), 13, COL["muted"])
+            draw_text(s, f"Hành động: {act_of(node.action) if node.action else '— (root)'}", (x, card.y + 28), 13, COL["muted"])
+            pc = percept_of(node.action)
+            if self.env == "partial" and self.algo == "AO" and node.action:
+                pc = belief_percept(self.problem.q.percept, node.state)
+            draw_text(s, f"Độ sâu: {node_depth(node)}" + (f" · {fmt_percept(pc)}" if pc else ""), (x, card.y + 47), 13,
+                      COL["muted"])
             if self.is_ucs:
                 step_c = f" (+{node.path_cost - node.parent.path_cost})" if node.parent else ""
                 draw_text(s, f"Chi phí g(n): {node.path_cost}{step_c}", (x, card.y + 66), 13, COL["orange"], True)
@@ -2232,10 +2716,15 @@ class App:
             if child_goal:
                 msg = f"Con '{m.found.action}' là goal → hiện ở cuối Frontier (thẻ GOAL) → dừng."
             elif st is not None:
-                msg = explain(self.algo, m.trace_of(st), i)
+                msg = explain(self.algo, m.trace_of(st), i, self.is_belief)
             else:
                 msg = ""
             lines = wrap_text(msg, 13, R.w - 36)
+        if self.play_msg is not None and self.play_idx == len(self.play_states) - 1:
+            lines = wrap_text(self.play_msg[1], 13, R.w - 36)
+        elif self.paused_big:
+            lines = wrap_text("Không gian belief quá lớn nên tạm dừng. Bấm Kết quả để chạy tiếp, hoặc giảm số trạng thái "
+                              "trong belief ban đầu.", 13, R.w - 36)
         y = card.bottom + 12
         for ln in lines[:4]:
             draw_text(s, ln, (R.x + 18, y), 13, COL["text"])
@@ -2277,7 +2766,7 @@ class App:
         def paint_front(surf, rect, node, idx):
             if node is goal_node:
                 a = int(70 + 185 * min(1, age / 0.35))
-                paint_card(surf, rect, self.game, node.state, gl, COL["green"], 2, a, "GOAL", COL["green"])
+                self.paint(surf, rect, node.state, gl, COL["green"], 2, a, "GOAL", COL["green"])
                 return
             a, border, bw = 255, COL["border"], 1
             if id(node) in just_ids:
@@ -2288,7 +2777,7 @@ class App:
                 border = mix(COL["green"], COL["border"], 0.5)
                 bw = 2
             tag = head_tag if idx == 0 else None
-            paint_card(surf, rect, self.game, node.state, gl, border, bw, a, tag, COL["orange"],
+            self.paint(surf, rect, node.state, gl, border, bw, a, tag, COL["orange"],
                        self.card_tag(node))
 
         n_front = m.frontier_len
@@ -2318,7 +2807,7 @@ class App:
                 tag = "CHỌN" if idx < self.param else None
                 if tag:
                     border, bw = COL["orange"], 2
-            paint_card(surf, rect, self.game, state, gl, border, bw, a, tag, COL["accent"], cost)
+            self.paint(surf, rect, state, gl, border, bw, a, tag, COL["accent"], cost)
 
         draw_panel(s, EMPTY_RECT, "Empty", COL["gray"],
                    subtitle={"DLS": "đã gọi đệ quy (DLS không có explored)",
@@ -2331,6 +2820,31 @@ class App:
                    badge=f"{len(m.explored)} node", badge_color=COL["gray"])
         self.empty_list.draw(s, len(m.explored), m.explored_slice, paint_empty, "Chưa thăm node nào")
 
+    def plan_lines(self, plan):
+        """Kế hoạch AND-OR -> [(thụt lề, dòng chữ, màu)]. Belief: nhánh if theo percept (partial);
+        sensorless không có gì để rẽ nhánh nên kế hoạch là 1 chuỗi hành động."""
+        lines = []
+        if plan is None:
+            return lines
+
+        def walk(pl, ind):
+            if pl == []:
+                lines.append((ind, "Goal", COL["green"]))
+                return
+            action, branches = pl
+            if self.env == "sensorless":
+                (b, sub), = branches.items()
+                lines.append((ind, f"{action}  → còn {len(b)} trạng thái", COL["accent"]))
+                return walk(sub, ind)
+            lines.append((ind, action, COL["accent"]))
+            for st, sub in branches.items():
+                cond = (f"if percept {fmt_percept(self.problem.q.percept(st[0]))}:" if self.is_belief
+                        else "if " + and_or_search.format_state(st) + ":")
+                lines.append((ind, cond, COL["muted"]))
+                walk(sub, ind + 1)
+        walk(plan, 0)
+        return lines
+
     def draw_plan_panel(self, s):
         """AND-OR: vẽ kế hoạch có điều kiện dạng cây if (giống print_plan của notebook)."""
         m, R = self.machine, PATH_RECT
@@ -2338,31 +2852,23 @@ class App:
         draw_panel(s, R, "Kế hoạch", COL["green"], subtitle="kế hoạch có điều kiện (cây if)",
                    badge="Phát lại = chạy thử" if plan is not None else None, badge_color=COL["green"])
         if plan is None:
-            msg = ("Không có kế hoạch chắc chắn thành công (Suck hút hỏng có thể lặp mãi)." if m.exhausted
+            msg = ("Không có kế hoạch nào chắc chắn thành công với mọi trường hợp." if m.exhausted and self.is_belief
+                   else "Không có kế hoạch chắc chắn thành công (Suck hút hỏng có thể lặp mãi)." if m.exhausted
                    else "Chưa có kế hoạch — kế hoạch có điều kiện sẽ hiện ở đây.")
             if self.algo_warning():
                 msg = "AND-OR Search chỉ dùng cho Vacuum Robot."
             draw_text(s, msg, (R.centerx, R.centery + 10), 14, COL["muted"], False, "center")
             return
-        lines = []
-
-        def walk(pl, ind):
-            if pl == []:
-                lines.append((ind, "Goal", COL["green"]))
-                return
-            action, branches = pl
-            lines.append((ind, action, COL["accent"]))
-            for st, sub in branches.items():
-                lines.append((ind, "if " + and_or_search.format_state(st) + ":", COL["muted"]))
-                walk(sub, ind + 1)
-        walk(plan, 0)
-        y = R.y + 46
-        for ind, text, col in lines:
-            if y > R.bottom - 22:
-                draw_text(s, "…", (R.x + 22, y), 14, COL["muted"], True)
-                break
-            draw_text(s, text, (R.x + 22 + 28 * ind, y), 14, col, True)
-            y += 22
+        lines = self.plan_lines(plan)
+        top, avail = R.y + 46, R.h - 60
+        lh = clamp(avail / len(lines), 15, 22)          # kế hoạch dài thì thu nhỏ dòng, vẫn dài thì chia cột
+        per = int(avail // lh)
+        size = 14 if lh >= 19 else 12
+        ncol = -(-len(lines) // per)
+        colw = (R.w - 44) / max(1, ncol)
+        for i, (ind, text, col) in enumerate(lines):
+            x = R.x + 22 + (i // per) * colw + (28 if ncol == 1 else 14) * ind
+            draw_text(s, text, (x, top + (i % per) * lh), size, col, True)
 
     def draw_path_panel(self, s):
         m = self.machine
@@ -2371,7 +2877,10 @@ class App:
             return self.draw_plan_panel(s)
         states = m.path_states()
         acts = m.path_actions()
-        draw_panel(s, R, "Đường đi", COL["green"], subtitle="từ trạng thái đầu đến goal",
+        sub = "từ trạng thái đầu đến goal"
+        if self.is_belief:
+            sub = "chỉ đúng khi nhận đúng các percept này" if self.env == "partial" else "đúng với mọi trạng thái trong belief"
+        draw_panel(s, R, "Đường đi", COL["green"], subtitle=sub,
                    badge=(f"{len(acts)} bước" + (f" · chi phí {m.found.path_cost}" if self.has_cost else ""))
                    if m.found else None, badge_color=COL["green"])
         if m.found is None:
@@ -2394,7 +2903,7 @@ class App:
             text = "(trạng thái đầu đã là goal)"
         else:
             text = ""
-            for i, a in enumerate(acts):
+            for i, a in enumerate(map(act_of, acts)):
                 t = a if i == 0 else text + " → " + a
                 rest = len(acts) - i - 1
                 suffix = f" … (+{rest})" if rest else ""
@@ -2413,10 +2922,10 @@ class App:
             card = pygame.Rect(rect.x, rect.y, 64, 64)
             is_last = idx == last_i
             border = COL["green"] if is_last else (COL["accent"] if idx == 0 else COL["border"])
-            tag = "START" if idx == 0 else acts[idx - 1]
+            tag = "START" if idx == 0 else act_of(acts[idx - 1])
             if self.has_cost and idx:
                 tag += f" +{costs[idx] - costs[idx - 1]}"
-            paint_card(surf, card, self.game, state, gl, border, 2 if (is_last or idx == 0) else 1, 255, tag,
+            self.paint(surf, card, state, gl, border, 2 if (is_last or idx == 0) else 1, 255, tag,
                        COL["green"] if is_last else COL["accent"])
             label = f"Bước {idx}" + (" · GOAL" if is_last else "")
             if self.is_ucs:
@@ -2425,6 +2934,12 @@ class App:
                 label = f"VALUE={self.problem.value(state)}" + (" · GOAL" if is_last else "")
             elif self.is_heur:              # giống notebook: in h của từng bước
                 label = f"h={self.problem.heuristic(state)}" + (" · GOAL" if is_last else "")
+            if self.is_belief:                  # ×(số trạng thái) + percept, hoặc g / h / VALUE
+                pc = percept_of(acts[idx - 1]) if idx else None
+                extra = (fmt_percept(pc) if pc else f"g={costs[idx]}" if self.is_ucs else
+                         f"v={self.problem.value(state)}" if self.is_local or self.algo == "LBS" else
+                         f"h={self.problem.heuristic(state)}" if self.is_heur else "")
+                label = f"×{len(state)}" + (f" {extra}" if extra else "")
             draw_text(surf, label, (card.centerx, card.bottom + 5), 11,
                       COL["green"] if is_last else COL["muted"], True, "midtop")
             if not is_last and (idx % cols) != cols - 1:

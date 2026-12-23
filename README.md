@@ -1,6 +1,6 @@
 # Search Visualizer — BFS, DFS, UCS, DLS, IDS, GBFS, A*, RBFS, Hill Climbing, Simulated Annealing, Local Beam & AND-OR trên 8-Puzzle và Vacuum Robot
 
-Ứng dụng **Python + Pygame** minh họa từng bước mười hai thuật toán tìm kiếm **BFS**, **DFS**, **UCS** (Uniform Cost Search), **DLS** (Depth-Limited Search), **IDS** (Iterative Deepening Search), **GBFS** (Greedy Best-First Search), **A\***, **RBFS** (Recursive Best-First Search) và các thuật toán tìm kiếm cục bộ **Hill Climbing**, **Simulated Annealing**, **Local Beam Search**, cùng **AND-OR Search** cho môi trường không xác định trên hai bài toán **8-Puzzle** và **Vacuum Robot**. Mỗi lần bấm *Next*, thuật toán chạy đúng **một dòng code**: bảng **Code** highlight dòng đó, các bảng Node, Frontier (Queue/Stack), Empty cập nhật ngay theo dòng vừa chạy (`dequeue`, `explored.add`, `enqueue`…). Nút *Node tiếp* chạy hết cả vòng lặp để xét xong một node. Khi tìm thấy goal, bảng **Đường đi** hiện toàn bộ đường đi từ đầu đến goal.
+Ứng dụng **Python + Pygame** minh họa từng bước mười hai thuật toán tìm kiếm **BFS**, **DFS**, **UCS** (Uniform Cost Search), **DLS** (Depth-Limited Search), **IDS** (Iterative Deepening Search), **GBFS** (Greedy Best-First Search), **A\***, **RBFS** (Recursive Best-First Search) và các thuật toán tìm kiếm cục bộ **Hill Climbing**, **Simulated Annealing**, **Local Beam Search**, cùng **AND-OR Search** cho môi trường không xác định trên hai bài toán **8-Puzzle** và **Vacuum Robot**, trong ba môi trường *Fully Observable*, *Partially Observable* và *Sensorless*. Mỗi lần bấm *Next*, thuật toán chạy đúng **một dòng code**: bảng **Code** highlight dòng đó, các bảng Node, Frontier (Queue/Stack), Empty cập nhật ngay theo dòng vừa chạy (`dequeue`, `explored.add`, `enqueue`…). Nút *Node tiếp* chạy hết cả vòng lặp để xét xong một node. Khi tìm thấy goal, bảng **Đường đi** hiện toàn bộ đường đi từ đầu đến goal.
 
 > **Sinh viên:** Mai Quốc Bảo · **MSSV:** 24110080 · HCM-UTE
 
@@ -9,6 +9,7 @@
 ## Tính năng
 
 - **Chọn trò chơi và thuật toán** bằng dropdown: 8-Puzzle / Vacuum Robot, BFS / DFS / UCS / DLS / IDS / GBFS / A* / RBFS / Hill Climbing / Simulated Annealing / Local Beam / AND-OR. Với DLS, chỉnh giới hạn độ sâu `limit` bằng nút `−` / `+` ở góc trên phải (hoặc phím `-` / `+`).
+- **Chọn môi trường** bằng dropdown: *Fully Observable* (mặc định), *Partially Observable*, *Sensorless*. Ở hai môi trường sau, thuật toán tìm kiếm trên **belief state** (tập các trạng thái có thể), xem mục [Partially Observable và Sensorless](#partially-observable-và-sensorless-notebook-buoi12).
 - **Điều khiển từng bước**:
   - `Next` / `Prev`: chạy tới / lùi lại **1 dòng code**.
   - `Node tiếp`: chạy hết vòng lặp hiện tại (xét xong 1 node), highlight lướt qua các dòng còn lại.
@@ -101,6 +102,24 @@ Không có frontier / explored: chỉ có trạng thái `current` và hàm `VALU
 - **Local Beam Search**: bắt đầu từ **k trạng thái ngẫu nhiên** (`random_state`, seed 24110080 như notebook; không dùng trạng thái đầu của bảng nhập). Mỗi vòng gom mọi successor (bỏ trùng), giữ lại k trạng thái có VALUE lớn nhất. Bảng **Frontier** = beam (k trạng thái hiện tại), bảng **Empty** = `all_successors` đã sắp theo VALUE (`CHỌN` = được giữ lại). Chỉnh **k** bằng nút `−` / `+` (mặc định 10 với 8-Puzzle, 2 với Vacuum).
 - **AND-OR Search**: chỉ dùng cho **Vacuum** (môi trường không xác định: `results` trả về nhiều kết quả). Mỗi bước = 1 lời gọi `OR_SEARCH`, bảng **Frontier** = ngăn xếp các lời gọi `OR_SEARCH`. Kết quả là **kế hoạch có điều kiện** dạng cây `if` (bảng Kế hoạch); nút *Phát lại* chạy thử kế hoạch (môi trường chọn ngẫu nhiên kết quả). Chọn mô hình `erratic` (vacuum thất thường, có kế hoạch) hoặc `slide` (Suck hút hỏng → không có kế hoạch) bằng nút `−` / `+`.
 
+### Partially Observable và Sensorless (notebook Buoi12)
+
+Robot không biết chắc mình đang ở trạng thái nào, nên mỗi node chứa một **belief** = tập các trạng thái có thể. Goal đạt được khi **mọi** trạng thái trong belief đều là goal.
+
+- **Sensorless**: không có cảm biến. Mỗi hành động chỉ `PREDICT` (áp dụng hành động cho mọi trạng thái; trạng thái nào không làm được thì giữ nguyên). Đường đi tìm được đúng với mọi trạng thái trong belief.
+- **Partially Observable**: sau `PREDICT`, robot nhận **percept** rồi `UPDATE` (chỉ giữ trạng thái cho đúng percept đó), nên một hành động sinh một node con cho mỗi percept. Percept của 8-Puzzle là hàng chứa ô trống, của Vacuum là (vị trí, tình trạng phòng đang đứng). Như notebook, đường đi **chỉ đúng khi nhận đúng các percept đó**; chỉ AND-OR Search cho kế hoạch đúng với mọi percept.
+
+Trong app:
+
+- **Bàn chơi** vẽ mọi trạng thái trong belief. Thẻ ghi `×n` = số trạng thái; rê chuột lên thẻ để xem đủ các trạng thái. Thẻ 8-Puzzle hiện `?` ở ô mà các trạng thái khác nhau; thẻ Vacuum là bản đồ 8 trạng thái, trạng thái thuộc belief thì sáng.
+- **Đầu vào**: thêm / bỏ trạng thái trong belief ban đầu (8-Puzzle tối đa 4 trạng thái, Vacuum bật / tắt từng thẻ trong 8 trạng thái). Mặc định là ví dụ của notebook. Bấm ▶ *Phát lại* nhiều lần: mỗi lần app lấy một trạng thái làm **trạng thái thật** và báo nếu percept thật khác dự đoán.
+- **BFS, DFS** dùng đúng code của notebook Buoi12. Các thuật toán còn lại notebook không có, app **mở rộng theo cùng mẫu** (`belief_actions`, `child_nodes`) với quy ước: chi phí tính theo hành động; `h(belief)` = h lớn nhất, `VALUE(belief)` = VALUE thấp nhất trong belief; k belief đầu của Local Beam = đi ngẫu nhiên từ belief ban đầu; AND-OR (chỉ Vacuum) có thêm mô hình `deterministic`.
+- Không gian belief của 8-Puzzle sensorless rất lớn: từ 3 trạng thái trở lên có thể không tìm ra lời giải trong thời gian hợp lý. *Kết quả* tự tạm dừng sau 20 000 bước hoặc 20 giây, bấm lần nữa để chạy tiếp.
+
+| 8-Puzzle · Partially Observable · BFS | Vacuum Robot · Sensorless · A* |
+|---|---|
+| ![Partially Observable](screenshots/08_puzzle_partial.png) | ![Sensorless](screenshots/09_vacuum_sensorless.png) |
+
 ### Heuristic h(n) (dùng cho GBFS, A*, RBFS)
 
 - **8-Puzzle**: tổng khoảng cách Manhattan của các ô tới vị trí trong goal (`heuristic_puzzle`, notebook Buoi8). App cho đổi goal nên h được tính theo goal đang chọn (`problems.py`); với goal mặc định dùng đúng hàm của notebook.
@@ -132,9 +151,11 @@ Ví dụ với 8-Puzzle `((1,2,3),(4,0,6),(7,5,8))` → `((1,2,3),(4,5,6),(7,8,0
 ├── simulated_annealing.py  # notebook Buoi10 chép đủ mọi cell: schedule, SIMULATED_ANNEALING()     (chạy thử: python simulated_annealing.py)
 ├── local_beam_search.py    # notebook Buoi11 chép đủ mọi cell: random_state, LOCAL_BEAM_SEARCH()  (chạy thử: python local_beam_search.py)
 ├── and_or_search.py        # notebook Buoi11 chép đủ mọi cell: OR_SEARCH, AND_SEARCH, print_plan (chạy thử: python and_or_search.py)
+├── bfs_belief.py   # notebook Buoi12 BFS chép đủ mọi cell: belief_actions, predict, update, child_nodes, BFS() (chạy thử: python bfs_belief.py)
+├── dfs_belief.py   # notebook Buoi12 DFS chép đủ mọi cell: như trên với Stack, DFS()                    (chạy thử: python dfs_belief.py)
 ├── stepper.py      # 12 thuật toán chạy từng bước (BFSStepper … AndOrStepper, SearchMachine) + highlight dòng code
 ├── scaling.py      # vẽ sắc nét ở độ phân giải thật của cửa sổ (HiDPI): Surface + hàm vẽ theo toạ độ logic, Viewport
-├── problems.py     # khởi tạo bài toán cho app: trạng thái mặc định, tạo Problem, xáo trộn, kiểm tra giải được
+├── problems.py     # khởi tạo bài toán cho app: trạng thái mặc định, tạo Problem (cả belief), xáo trộn, kiểm tra giải được
 ├── ute_logo.png    # logo trường
 └── screenshots/    # ảnh dùng trong README
 ```

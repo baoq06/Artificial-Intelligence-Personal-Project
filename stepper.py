@@ -34,6 +34,7 @@ from collections import Counter
 import and_or_search
 import astar
 import bfs
+import bfs_belief
 import dfs
 import dls
 import gbfs
@@ -43,6 +44,7 @@ import local_beam_search
 import rbfs
 import simulated_annealing
 import ucs
+from problems import act_of, belief_percept, fmt_percept, percept_of
 
 
 # ##############################################################################
@@ -364,6 +366,14 @@ class UCSStepper(SearchAlgorithm):
 # DLS chạy từng bước - notebook Buoi7 (dls.py)
 # ##############################################################################
 
+def _child_note(action, note=""):
+    """Ghi chú của dòng sinh node con; môi trường partial thì kèm percept nhận được."""
+    pc = percept_of(action)
+    if pc is None:
+        return note
+    return fmt_percept(pc) + (f" · {note}" if note else "")
+
+
 def _fmt_result(result):
     if result is None:
         return "None"
@@ -436,10 +446,13 @@ class DLSStepper(SearchAlgorithm):
         yield ("rec_limit", "False", None, None)
         cutoff_occurred = False
         yield ("rec_flag_init", "", None, None)
+        last_act = None
         for action in problem.actions(node.state):
-            yield ("rec_for", f"action = '{action}'", None, None)
+            if percept_of(action) is None or act_of(action) != last_act:
+                yield ("rec_for", f"action = '{act_of(action)}'", None, None)
+            last_act = act_of(action)
             child = self.mod.child_node(problem, node, action)
-            yield ("rec_child", f"depth = {child.depth}", None, None)
+            yield ("rec_child", _child_note(action, f"depth = {child.depth}"), None, None)
             yield ("rec_call", f"limit - 1 = {limit - 1}", None, None)
             result = yield from self._rec(child, problem, limit - 1)
             yield ("rec_call", f"result = {_fmt_result(result)}", None, None)
@@ -1029,6 +1042,27 @@ def fmt_vac(state):
     return and_or_search.format_state(state)
 
 
+def results_deterministic(state, action):
+    """Vacuum thường (hành động xác định) viết dưới dạng results của AND-OR."""
+    return [bfs_belief.result_vacuum(state, action)]
+
+
+def belief_and_results(q, results):
+    """RESULTS(belief, action) cho AND-OR: PREDICT với mọi kết quả có thể của results(), rồi tách theo percept.
+    Trả về danh sách belief (sensorless: đúng 1 belief)."""
+    def f(belief, action):
+        out = bfs_belief.make_belief([r for st in belief
+                                      for r in (results(st, action) if action in q.actions(st) else [st])])
+        if q.percept is None:
+            return [out]
+        percepts = []
+        for st in out:
+            if q.percept(st) not in percepts:
+                percepts.append(q.percept(st))
+        return [bfs_belief.update(q, out, pc) for pc in percepts]
+    return f
+
+
 class AndOrStepper(DLSStepper):
     """Mỗi bước = 1 lời gọi OR_SEARCH(problem, state, path). Bảng Frontier = ngăn xếp các lời gọi OR_SEARCH
     đang chạy, bảng Empty = các trạng thái đã gọi OR_SEARCH. Kết quả = kế hoạch có điều kiện (cây if).
@@ -1040,11 +1074,25 @@ class AndOrStepper(DLSStepper):
     def __init__(self, machine):
         super().__init__(machine)
         m = machine
-        results = (self.mod.results_slide_vacuum if m.limit == "slide" else self.mod.results_erratic_vacuum)
-        # Problem của notebook: Problem(initial, goal, actions_vacuum, results_...)
-        self.p = self.mod.Problem(m.problem.initial_state, m.problem.goal_condition, m.problem.actions, results)
+        results = {"slide": self.mod.results_slide_vacuum, "deterministic": results_deterministic}.get(
+            m.limit, self.mod.results_erratic_vacuum)
+        self.q = getattr(m.problem, "q", None)  # khác None: state là belief (môi trường partial / sensorless)
+        self.results0 = results                 # results trên trạng thái vật lý
+        actions = m.problem.actions
         st0 = m.problem.initial_state
         self.ok = isinstance(st0[0], str)       # chỉ Vacuum: state = ("A", (...))
+        if self.q is not None:
+            self.ok = m.problem.game == "vacuum"
+            actions = lambda b: bfs_belief.belief_actions(self.q, b)
+            results = belief_and_results(self.q, results)
+        # Problem của notebook: Problem(initial, goal, actions_vacuum, results_...)
+        self.p = self.mod.Problem(m.problem.initial_state, m.problem.goal_condition, actions, results)
+
+    def fmt(self, state):
+        if self.q is None:
+            return fmt_vac(state)
+        pc = belief_percept(self.q.percept, state) if self.q.percept else None
+        return (f"{fmt_percept(pc)} · " if pc else "") + f"{len(state)} trạng thái"
 
     def make_root(self):
         return StateNode(self.m.problem.initial_state)
@@ -1061,7 +1109,7 @@ class AndOrStepper(DLSStepper):
 
     def _or(self, node, path):
         p, mod, state = self.p, self.mod, node.state
-        yield ("or_def", f"{fmt_vac(state)}, path: {len(path)}", "call", node)
+        yield ("or_def", f"{self.fmt(state)}, path: {len(path)}", "call", node)
         if mod.is_goal(p, state):                               # S2
             yield ("or_goal", "True", None, None)
             yield ("or_return_goal", "[]", "ret", node)
@@ -1075,7 +1123,7 @@ class AndOrStepper(DLSStepper):
         for action in p.actions(state):                         # S3
             yield ("or_for", f"action = '{action}'", None, None)
             outs = p.results(state, action)                     # S4
-            yield ("or_and_call", f"results: {len(outs)} trạng thái", None, None)
+            yield ("or_and_call", f"results: {len(outs)} {'trạng thái' if self.q is None else 'belief'}", None, None)
             plan = yield from self._and(outs, [state] + path, node, action)
             yield ("or_and_call", f"plan = {'None' if plan is None else 'có kế hoạch'}", None, None)
             if plan is not None:                                # S6
@@ -1091,7 +1139,7 @@ class AndOrStepper(DLSStepper):
         plans = {}
         yield ("and_plans_init", "", None, None)
         for st in states:                                       # S5
-            yield ("and_for", f"s = {fmt_vac(st)}", None, None)
+            yield ("and_for", f"s = {self.fmt(st)}", None, None)
             child = StateNode(st, parent, action)
             plan = yield from self._or(child, path)
             yield ("and_or_call", f"plan = {'None' if plan is None else 'có kế hoạch'}", None, None)
@@ -1855,6 +1903,83 @@ def code_lines(algo, game, initial, goal, limit=None):
     return body + [("", None)] + setup
 
 
+def belief_code_lines(algo, game, env, initial, goal, limit=None):
+    """Code hiển thị khi state là belief. BFS / DFS: đúng cell 10 của notebook Buoi12. Các thuật toán khác notebook
+    không có: đổi code gốc theo cùng mẫu (belief_actions + vòng for child in child_nodes)."""
+    src = code_lines(algo, "vacuum" if algo == "AO" else game,
+                     ("A", ("Dirty", "Dirty")) if algo == "AO" else initial[0], goal, limit)
+    end = next(i for i, (_, tag) in enumerate(src) if tag in ("setup_init", "setup_goal"))      # bỏ phần chạy thử cũ
+    while end and (src[end - 1][0].startswith("# -") or not src[end - 1][0]):
+        end -= 1
+    body, nest = [], None                       # nest: thụt lề của `for action` khi đang ở trong vòng for child
+    for text, tag in src[:end]:
+        ind = len(text) - len(text.lstrip())
+        if nest is not None and text.strip() and ind <= nest:
+            nest = None
+        if "in problem.actions(node.state):" in text:
+            text = text.replace("problem.actions(node.state)", "belief_actions(problem, node.state)")
+        elif "in problem.actions(state):" in text:
+            text = text.replace("problem.actions(state)", "belief_actions(problem, state)")
+        elif text.strip() == "child = child_node(problem, node, action)":
+            body.append((" " * ind + "for child in child_nodes(problem, node, action):", tag))
+            nest = ind - 4
+            continue
+        elif "problem.results(state, action)" in text:
+            text = text.replace("problem.results(state, action)", "results(problem, state, action)")
+        elif nest is not None and text.strip():
+            text = "    " + text
+        body.append((text, tag))
+    while body and not body[-1][0]:
+        body.pop()
+    if algo in ("BFS", "DFS"):
+        head = [(f"# hàm thuật toán {algo} trên không gian belief state", None)]
+    elif algo == "AO":
+        head = [("# state là belief (mở rộng từ Buoi11 + Buoi12)", None),
+                ("# results: PREDICT rồi UPDATE, mỗi percept cho 1 belief", None)]
+    else:
+        head = [("# state là belief: mở rộng theo mẫu BFS / DFS của Buoi12", None),
+                ("# (notebook Buoi12 không có thuật toán này)", None)]
+    return head + body + [("", None)] + _setup_belief(algo, game, env, initial, goal, limit)
+
+
+def _setup_belief(algo, game, env, initial, goal, param):
+    names = {"partial": "Partially Observable", "sensorless": "Fully Sensorless"}
+    out = [(f"# {'8-puzzle' if game == 'puzzle' else 'Vacuum robot'}: {names[env]}", None)]
+    for i, st in enumerate(initial):
+        left = "initial = (" if i == 0 else "           "
+        out.append((left + _q(st) + ((",)" if len(initial) == 1 else ")") if i == len(initial) - 1 else ","), "setup_init"))
+    out.append((f"goal = {_q(goal)}" if game == "puzzle" else f"goal = lambda s: s[1] == {_q(goal)}", "setup_goal"))
+    extra = {"UCS": "step_cost", "GBFS": "step_cost, heuristic", "A*": "step_cost, heuristic",
+             "RBFS": "step_cost, heuristic", "HC": "value", "SA": "value", "LBS": "value, random_state"}.get(algo)
+    note = {"step_cost": "# step_cost: tính theo hành động", "step_cost, heuristic": "# h(belief) = h lớn nhất trong belief",
+            "value": "# VALUE(belief) = VALUE thấp nhất trong belief",
+            "value, random_state": "# k belief đầu: đi ngẫu nhiên từ initial"}.get(extra)
+    if algo == "AO":
+        note = {"deterministic": "# deterministic: Suck luôn hút sạch phòng đang đứng",
+                "slide": "# slide: Suck có thể hút hỏng, phòng vẫn bẩn"}.get(
+                    param, "# erratic: Suck có thể sạch luôn phòng bên / làm bẩn lại")
+    if note:
+        out.append((note, "setup_cost"))
+    res = f"results_{param}" if algo == "AO" else f"result_{game}"
+    out.append((f"problem = Problem(initial, goal, actions_{game}, {res}" + ("," if env == "partial" or extra else ")"),
+                "setup_problem"))
+    tail = ", ".join(x for x in (f"percept_{game}" if env == "partial" else None, extra) if x)
+    if tail:
+        out.append((f"                  {tail})", "setup_problem"))
+    if algo == "DLS":
+        out.append((f"limit = {param}", "setup_limit"))
+    if algo in ("SA", "LBS"):
+        out.append(("random.seed(24110080)  # cố định seed", "setup_seed"))
+    out.append(({"DLS": "result = DLS(problem, limit)", "IDS": "path, depth = IDS(problem)",
+                 "UCS": "path, cost = UCS(problem)", "GBFS": "path, cost = GBFS(problem)",
+                 "A*": "path, cost = A_star(problem)", "RBFS": "path, cost = RBFS(problem)",
+                 "HC": "state, path = HILL_CLIMBING(problem)",
+                 "SA": "state, moves = SIMULATED_ANNEALING(problem, schedule)",
+                 "LBS": f"state, path = LOCAL_BEAM_SEARCH(problem, k = {param})",
+                 "AO": "plan = AND_OR_SEARCH(problem)"}.get(algo, f"path = {algo}(problem)"), "call"))
+    return out
+
+
 def _setup_b11(algo, game, initial, goal, param):
     """Phần chạy thử (Buoi11) hiển thị dưới code thuật toán."""
     if algo == "LBS":
@@ -1936,7 +2061,29 @@ def init_trace(algo, root_is_goal, limit=None):
 
 
 def step_trace(algo, step, exhausted_after):
-    """Các dòng code đã chạy trong 1 vòng `while` (step), kèm giá trị hiện bên cạnh dòng."""
+    """Các dòng code đã chạy trong 1 vòng `while` (step), kèm giá trị hiện bên cạnh dòng.
+
+    Môi trường partial: hành động là cặp (action, percept), code có 2 vòng for lồng nhau -> dòng `for action`
+    chỉ chạy 1 lần cho mỗi hành động, dòng `for child in child_nodes(...)` chạy 1 lần cho mỗi percept."""
+    t = _step_trace(algo, step, exhausted_after)
+    if not any(percept_of(ev[0]) is not None for ev in step.events):
+        return t
+    out, k, last = [], -1, None
+    for tag, note in t:
+        if tag == "for":
+            k += 1
+            action = step.events[k][0]
+            if act_of(action) == last:
+                continue
+            last = act_of(action)
+            note = f"action = '{last}'"
+        elif tag == "child":
+            note = _child_note(step.events[k][0], note)
+        out.append((tag, note))
+    return out
+
+
+def _step_trace(algo, step, exhausted_after):
     t = [("while", "True"), ("pop", f"node = {_node_label(step.popped)}")]
     if algo in ("GBFS", "A*"):
         return _best_first_trace(algo, step, exhausted_after, t)
@@ -1983,14 +2130,20 @@ def step_trace(algo, step, exhausted_after):
     return t
 
 
-def explain(algo, trace, i):
-    """Giải thích ngắn dòng trace[i] vừa chạy (hiện ở bảng Node)."""
+def explain(algo, trace, i, belief=False):
+    """Giải thích ngắn dòng trace[i] vừa chạy (hiện ở bảng Node). belief: state là belief (partial / sensorless)."""
     if not trace or i < 0:
         return ""
     tag, note = trace[i]
+    if belief and tag in ("child", "rec_child"):
+        act = next((nt.split("=", 1)[-1].strip() for tg, nt in reversed(trace[:i + 1]) if tg in ("for", "rec_for")), "")
+        if note.startswith("("):            # partial: ghi chú bắt đầu bằng percept
+            pc, _, rest = note.partition(" · ")
+            return f"PREDICT với {act}, rồi UPDATE: chỉ giữ trạng thái cho percept {pc}." + (f" {rest}." if rest else "")
+        return f"PREDICT: áp dụng {act} cho mọi trạng thái trong belief." + (f" {note}." if note else "")
     action = ""
     for tg, nt in reversed(trace[:i + 1]):
-        if tg == "for":
+        if tg in ("for", "rec_for"):
             action = nt.split("=", 1)[-1].strip()
             break
     if algo == "LBS":

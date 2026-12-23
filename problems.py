@@ -6,7 +6,9 @@ Simulated Annealing) lấy từ hill_climbing.py (notebook Buoi10). File này ch
 mặc định, hàm tạo Problem, heuristic / VALUE theo goal đang chọn, xáo trộn ngẫu nhiên và kiểm tra đầu vào.
 """
 import random
+from functools import lru_cache
 
+import bfs_belief
 from astar import (GOAL_PUZZLE, Problem, actions_puzzle, actions_vacuum, heuristic_puzzle, heuristic_vacuum,
                    result_puzzle, result_vacuum, step_cost_puzzle, step_cost_vacuum)
 from hill_climbing import value_puzzle, value_vacuum
@@ -141,3 +143,116 @@ def vacuum_reachable(initial, goal_rooms):
         if cur == "Clean" and want == "Dirty":
             return False
     return True
+
+
+# ##############################################################################
+# Môi trường không quan sát đầy đủ (notebook Buoi12): tìm kiếm trên belief state
+# ##############################################################################
+#
+# Belief = tuple đã sắp xếp các trạng thái mà agent cho là có thể. make_belief_problem() biến bài toán belief
+# thành một Problem "bình thường" (state = belief), nhờ vậy mọi thuật toán của app chạy được mà không phải viết lại:
+#   sensorless : hành động a             -> result = predict(belief, a)
+#   partial    : hành động (a, percept)  -> result = update(predict(belief, a), percept)
+# Thứ tự (a, percept) đúng bằng 2 vòng for lồng nhau của notebook (for action ... for child in child_nodes ...).
+
+ENVS = ("full", "partial", "sensorless")
+MAX_PUZZLE_BELIEF = 4           # 8-puzzle: số trạng thái tối đa trong belief đầu (không gian belief phình rất nhanh)
+
+# belief ban đầu mặc định = ví dụ của notebook Buoi12
+BELIEF_INIT = {
+    ("puzzle", "partial"): (((1, 2, 3), (4, 0, 6), (7, 5, 8)), ((1, 2, 3), (4, 0, 6), (5, 7, 8))),
+    ("puzzle", "sensorless"): (((1, 2, 3), (4, 5, 6), (7, 0, 8)), ((1, 2, 3), (4, 5, 6), (0, 7, 8))),
+    ("vacuum", "partial"): (("A", ("Dirty", "Dirty")), ("A", ("Dirty", "Clean"))),
+    ("vacuum", "sensorless"): tuple((loc, (rA, rB)) for loc in ["A", "B"] for rA in ["Dirty", "Clean"]
+                                    for rB in ["Dirty", "Clean"]),
+}
+
+
+def percept_of_game(game):
+    return bfs_belief.percept_puzzle if game == "puzzle" else bfs_belief.percept_vacuum
+
+
+def belief_percept(percept, belief):
+    """Percept chung của cả belief; None nếu các trạng thái cho percept khác nhau (belief đầu, chưa nhận percept)."""
+    found = {percept(st) for st in belief}
+    return found.pop() if len(found) == 1 else None
+
+
+def fmt_percept(p):
+    """(7, 0, 8) -> (7 0 8) ; ('B', 'Clean') -> (B, Clean)"""
+    if p is None:
+        return ""
+    return "(" + (", " if isinstance(p[0], str) else " ").join(str(x) for x in p) + ")"
+
+
+class BeliefAction(str):
+    """Partially observable: hành động kèm percept nhận được sau đó. Hiển thị như chuỗi "Right · (B, Clean)"."""
+
+    def __new__(cls, act, percept):
+        o = super().__new__(cls, f"{act} · {fmt_percept(percept)}")
+        o.act, o.percept = act, percept
+        return o
+
+
+def act_of(action):
+    """Tên hành động (bỏ phần percept)."""
+    return getattr(action, "act", action)
+
+
+def percept_of(action):
+    return getattr(action, "percept", None)
+
+
+def make_belief_problem(game, belief, goal, env):
+    """Problem mà state là belief. problem.q = Problem của notebook Buoi12, problem.base = bài toán vật lý."""
+    make = make_puzzle_problem if game == "puzzle" else make_vacuum_problem
+    base = make(belief[0], goal)
+    percept = percept_of_game(game) if env == "partial" else None
+    q = bfs_belief.Problem(belief, base.goal_condition, base.actions, base.result, percept)
+
+    results = lru_cache(maxsize=4096)(lambda b, a: bfs_belief.belief_results(q, b, a))
+    if percept is None:
+        actions = lambda b: bfs_belief.belief_actions(q, b)
+        result = lambda b, a: results(b, a)[0][1]
+    else:
+        actions = lambda b: [BeliefAction(a, p) for a in bfs_belief.belief_actions(q, b) for p, _ in results(b, a)]
+        result = lambda b, a: next(nb for p, nb in results(b, a.act) if p == a.percept)
+
+    # Phần notebook không có (app tự quy ước): chi phí theo hành động; h(belief) = h lớn nhất (vẫn chấp nhận được
+    # và nhất quán nên A* tối ưu); VALUE(belief) = VALUE thấp nhất trong belief.
+    problem = Problem(q.initial_state, lambda b: bfs_belief.is_goal(q, b), actions, result,
+                      lambda b, a: base.step_cost(b[0], act_of(a)),
+                      lambda b: max(base.heuristic(s) for s in b))
+    problem.value = lambda b: min(base.value(s) for s in b)
+
+    def random_state():
+        """Local Beam Search: 1 belief ngẫu nhiên = đi ngẫu nhiên vài bước từ belief ban đầu."""
+        b = q.initial_state
+        for _ in range(random.randint(1, 6)):
+            b = result(b, random.choice(actions(b)))
+        return b
+    problem.random_state = random_state
+    problem.q, problem.base, problem.game, problem.env = q, base, game, env
+    return problem
+
+
+def state_solvable(game, state, goal):
+    return puzzle_solvable(state, goal) if game == "puzzle" else vacuum_reachable(state, goal)
+
+
+def random_belief(game, goal, env):
+    """Belief ban đầu ngẫu nhiên cho nút Random (partial: các trạng thái có cùng percept, như notebook)."""
+    if game == "vacuum":
+        every = BELIEF_INIT[("vacuum", "sensorless")]
+        if env == "partial":
+            p = percept_of_game(game)(random.choice(every))
+            pool = [s for s in every if percept_of_game(game)(s) == p]
+            return bfs_belief.make_belief(pool)
+        return bfs_belief.make_belief(random.sample(every, random.randint(2, 8)))
+    steps = 4 if env == "sensorless" else 8
+    first = random_puzzle(goal, steps)
+    for _ in range(400):
+        other = random_puzzle(goal, steps)
+        if other != first and (env == "sensorless" or percept_of_game(game)(other) == percept_of_game(game)(first)):
+            break
+    return bfs_belief.make_belief([first, other])
