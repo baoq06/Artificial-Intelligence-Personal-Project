@@ -1,4 +1,4 @@
-"""Search Visualizer: BFS / DFS / UCS trên 8-puzzle và Vacuum robot (pygame).
+"""Search Visualizer: 12 thuật toán tìm kiếm trên 8-puzzle, Vacuum robot và 3 thuật toán CSP tô màu bản đồ (pygame).
 
 Chạy:  python visualizer.py
 Phím tắt:  →  Next   ←  Prev   Space  Auto   R  Reset   ↑ ↓ / PgUp PgDn  cuộn trang
@@ -15,6 +15,7 @@ import time
 import pygame
 
 import scaling
+import ac3
 import and_or_search
 import bfs_belief
 import simulated_annealing
@@ -22,8 +23,8 @@ from problems import (BELIEF_INIT, MAX_PUZZLE_BELIEF, PUZZLE_GOAL, PUZZLE_INIT, 
                       belief_percept, fmt_percept, make_belief_problem, make_puzzle_problem, make_vacuum_problem, percept_of,
                       percept_of_game, puzzle_solvable, random_belief, random_puzzle,
                       vacuum_reachable)
-from stepper import (SearchMachine, belief_code_lines, code_lines, explain, fmt_f, init_trace, node_depth,
-                     solution_costs, step_trace)
+from stepper import (CSP_INIT_TRACE, CSPMachine, SearchMachine, belief_code_lines, code_lines, csp_code_lines, explain,
+                     fmt_f, init_trace, node_depth, solution_costs, step_trace)
 
 
 # ##############################################################################
@@ -340,6 +341,7 @@ class Dropdown:
         self.hover_head = 0.0
         self.hover = [0.0] * len(options)
         self.row_h = 38
+        self.locked = None              # chuỗi: khóa menu và hiện chuỗi này thay cho lựa chọn
 
     def set_options(self, options, selected=None):
         self.options = options
@@ -356,6 +358,8 @@ class Dropdown:
 
     def click(self, pos):
         """Trả về (consumed, selected_index_or_None)."""
+        if self.locked:
+            return self.rect.collidepoint(pos), None
         if self.rect.collidepoint(pos):
             self.open = not self.open
             return True, None
@@ -370,7 +374,7 @@ class Dropdown:
 
     def update(self, dt, mouse):
         self.anim = approach(self.anim, 1.0 if self.open else 0.0, dt, 20)
-        over = self.rect.collidepoint(mouse)
+        over = self.rect.collidepoint(mouse) and not self.locked
         self.hover_head = approach(self.hover_head, 1.0 if (over or self.open) else 0.0, dt, 16)
         for i in range(len(self.options)):
             on = self.open and self._opt_rect(i).collidepoint(mouse)
@@ -380,6 +384,9 @@ class Dropdown:
         r = self.rect
         rrect(surf, mix((16, 20, 33), (28, 34, 54), self.hover_head), r, 12, 1,
               mix(COL["border"], COL["accent"], self.hover_head))
+        if self.locked:
+            draw_text(surf, self.locked, (r.x + 16, r.centery), 14, COL["gray"], False, "midleft")
+            return
         draw_text(surf, self.options[self.selected], (r.x + 16, r.centery), 15, COL["text"], True, "midleft")
         # mũi tên xoay
         cx, cy = r.right - 20, r.centery
@@ -811,6 +818,197 @@ class BeliefBoard:
             real = self.real is not None and st == self.real
             paint_card(surf, r, self.game, st, self.goal, COL["green"] if real else COL["border"], 3 if real else 1, 255,
                        "THẬT" if real else None, COL["green"])
+
+
+# ------------------------------------------------------------------ bản đồ Úc (bài toán CSP tô màu)
+MAP_RGB = {"Red": (222, 78, 88), "Green": (46, 168, 112), "Blue": (78, 116, 236), "Yellow": (232, 186, 66)}
+MAP_COLORS = list(MAP_RGB)              # số màu n -> n màu đầu
+MAP_NAMES = {"WA": "Western Australia", "NT": "Northern Territory", "SA": "South Australia", "Q": "Queensland",
+             "NSW": "New South Wales", "V": "Victoria", "T": "Tasmania"}
+MAP_BLANK = (44, 53, 82)
+
+
+def _smooth(pts, n=4):
+    """Làm mượt đường bờ biển (Catmull-Rom), giữ nguyên 2 đầu mút để các vùng vẫn khít nhau."""
+    out = []
+    ext = [pts[0]] + pts + [pts[-1]]
+    for i in range(1, len(ext) - 2):
+        p0, p1, p2, p3 = ext[i - 1:i + 3]
+        for j in range(n):
+            t = j / n
+            out.append(tuple(0.5 * (2 * p1[k] + (p2[k] - p0[k]) * t + (2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k]) * t * t
+                                    + (3 * p1[k] - p0[k] - 3 * p2[k] + p3[k]) * t ** 3) for k in (0, 1)))
+    return out + [pts[-1]]
+
+
+def _build_map():
+    """Hình 7 vùng vẽ phỏng theo slide. Mỗi đường (bờ biển / biên giới) dùng chung cho các vùng 2 bên."""
+    A, B, C, D = (762, 598), (771, 831), (908, 627), (906, 737)
+    P, E, F, G, H, I = (768, 737), (1105, 787), (949, 776), (946, 853), (941, 912), (1062, 925)
+    wa = _smooth([A, (748, 594), (733, 580), (710, 573), (692, 581), (672, 610), (658, 635), (620, 663), (590, 688),
+                  (578, 716), (585, 752), (605, 800), (633, 848), (640, 868), (630, 884), (652, 889), (690, 877),
+                  (738, 850), B])
+    nt = _smooth([A, (772, 594), (781, 566), (800, 552), (828, 543), (865, 550), (902, 553), (890, 575), (868, 597),
+                  (885, 612), C])
+    q = _smooth([C, (936, 640), (955, 628), (966, 595), (975, 560), (984, 527), (992, 556), (998, 580), (1012, 589),
+                 (1022, 640), (1045, 682), (1080, 712), (1103, 747), E])
+    nsw = _smooth([E, (1100, 830), (1080, 882), I])
+    vic = _smooth([I, (1030, 931), (1008, 937), (985, 929), (965, 931), H])
+    sa = _smooth([H, (926, 893), (913, 850), (897, 880), (880, 848), (858, 825), (830, 818), (800, 821), B])
+    qn = _smooth([E, (1085, 782), (1070, 788), (1050, 784), F])
+    nv = _smooth([I, (1046, 906), (1040, 889), (1005, 885), (976, 871), (964, 858), G])
+    tas = _smooth([(975, 965), (990, 970), (1020, 965), (1018, 990), (1005, 1003), (990, 1006), (980, 992), (975, 965)])
+    corner = (949, 739)
+    return {"WA": wa + [P], "NT": nt + [D, P], "SA": [P, D, corner, F, G] + sa, "Q": q + qn[1:] + [corner, D],
+            "NSW": nsw + nv[1:] + [F] + qn[::-1][1:-1], "V": vic + [G] + nv[::-1][1:-1], "T": tas}
+
+
+MAP_POLY = _build_map()
+MAP_BOX = (576, 525, 1108, 1008)        # x0, y0, x1, y1 của toàn bản đồ
+MAP_LABEL = {"WA": (676, 735), "NT": (836, 655), "SA": (846, 764), "Q": (1006, 712), "NSW": (1026, 828),
+             "V": (1006, 911), "T": (960, 986)}
+
+
+class MapView:
+    """Bản đồ thu phóng vừa khung rect: vẽ vùng, nhãn, domain và cho biết vùng dưới chuột."""
+
+    def __init__(self, rect):
+        r = pygame.Rect(rect)
+        x0, y0, x1, y1 = MAP_BOX
+        self.k = min(r.w / (x1 - x0), r.h / (y1 - y0))
+        self.ox = r.x + (r.w - (x1 - x0) * self.k) / 2 - x0 * self.k
+        self.oy = r.y + (r.h - (y1 - y0) * self.k) / 2 - y0 * self.k
+        self.poly = {X: [self.pt(q) for q in pts] for X, pts in MAP_POLY.items()}
+
+    def pt(self, q):
+        return self.ox + q[0] * self.k, self.oy + q[1] * self.k
+
+    def region_at(self, pos):
+        x, y = pos
+        for X, pts in self.poly.items():
+            if X == "T":                # Tasmania rất nhỏ nên tính cả phần nhãn bên cạnh
+                lx, ly = self.pt(MAP_LABEL["T"])
+                if lx - 16 <= x <= lx + 40 and abs(y - ly) <= 13:
+                    return X
+            inside = False
+            for (ax, ay), (bx, by) in zip(pts, pts[1:] + pts[:1]):
+                if (ay > y) != (by > y) and x < (bx - ax) * (y - ay) / (by - ay) + ax:
+                    inside = not inside
+            if inside:
+                return X
+        return None
+
+    def region(self, surf, X, fill, border=(12, 15, 25), width=2):
+        scaling.polygon(surf, fill, self.poly[X])
+        self.outline(surf, X, border, width)
+
+    def outline(self, surf, X, color, width):
+        pts = self.poly[X]
+        scaling.lines(surf, color, True, pts, width)
+        if width > 2:                   # bo góc nối của nét dày
+            for q in pts[::2]:
+                scaling.circle(surf, color, q, width / 2)
+
+    def label(self, surf, X, size, dots=None):
+        """Tên vùng, kèm các chấm màu của domain: dots = [(màu, còn trong domain không)]."""
+        x, y = self.pt(MAP_LABEL[X])
+        dots = dots or []
+        r, gap = 4.5, 13 if X != "V" else 11
+        if X in ("V", "T"):             # vùng hẹp: tên và domain nằm trên 1 hàng
+            w = text_width(X, size, True) + (6 + gap * len(dots) if dots else 0)
+            x0 = x - w / 2 if X == "V" else x - w
+            draw_text(surf, X, (x0, y), size, COL["white"], True, "midleft")
+            cx, cy = x0 + text_width(X, size, True) + 6 + gap / 2, y + 1
+        else:
+            draw_text(surf, X, (x, y), size, COL["white"], True, "center")
+            cx, cy = x - gap * (len(dots) - 1) / 2, y + size * 0.62 + 10
+        for name, alive in dots:
+            draw_dot(surf, (cx, cy), r, name, alive)
+            cx += gap
+
+
+def draw_dot(surf, c, r, name, alive):
+    """Chấm màu của domain; đã bị loại thì chỉ còn viền mờ và gạch chéo."""
+    col = MAP_RGB[name]
+    if alive:
+        scaling.circle(surf, col, c, r)
+        scaling.circle(surf, COL["white"], c, r, 1)
+    else:
+        dim = mix(MAP_BLANK, col, 0.55)
+        scaling.circle(surf, dim, c, r, 1)
+        scaling.line(surf, dim, (c[0] - r, c[1] + r), (c[0] + r, c[1] - r), 1)
+
+
+class MapBoard:
+    """Bàn chơi CSP: tô màu dần theo frame hiện tại, màu chuyển mượt."""
+    W, H = 360, 272
+
+    def __init__(self):
+        self.view = MapView((12, 10, self.W - 24, self.H - 20))
+        self.cur = {X: MAP_BLANK for X in MAP_POLY}
+        self.target = dict(self.cur)
+        self.frame, self.values, self.algo, self.ended = None, {}, "BT", False
+
+    def set_frame(self, f, csp, algo, ended=False, snap=False):
+        """values: domain ban đầu của từng vùng (để vẽ cả giá trị đã bị loại)."""
+        self.frame, self.values, self.algo, self.ended = f, csp.domains, algo, ended
+        done = self.assigned()
+        for X in MAP_POLY:
+            col = MAP_BLANK
+            if X in done:
+                col = MAP_RGB[done[X]]
+            elif not f.domains[X]:
+                col = (86, 34, 44)
+            elif X == f.var and f.value and algo != "AC3":
+                col = mix(MAP_BLANK, MAP_RGB[f.value], 0.45)        # đang thử màu này
+            self.target[X] = col
+        if snap:
+            self.cur = dict(self.target)
+
+    def assigned(self):
+        """Vùng đã có màu: biến trong assignment; với AC-3 là biến chỉ còn đúng 1 giá trị."""
+        if self.algo == "AC3":
+            return {X: d[0] for X, d in self.frame.domains.items() if len(d) == 1}
+        return dict(self.frame.assignment)
+
+    def update(self, dt):
+        t = 1 - math.exp(-14 * dt)
+        for X in self.cur:
+            self.cur[X] = tuple(a + (b - a) * t for a, b in zip(self.cur[X], self.target[X]))
+
+    def draw(self, surf, origin):
+        f = self.frame
+        box = pygame.Rect(origin[0], origin[1], self.W, self.H)
+        rrect(surf, (14, 18, 30), box, 16, 1, COL["border"])
+        tmp = scaling.Surface((self.W, self.H), pygame.SRCALPHA)
+        done = self.assigned()
+        for X in MAP_POLY:
+            self.view.region(tmp, X, tuple(int(v) for v in self.cur[X]))
+        if f.arc:
+            self.view.outline(tmp, f.arc[1], COL["accent"], 3)
+        focus = f.arc[0] if f.arc else f.var
+        if focus and not self.ended:
+            self.view.outline(tmp, focus, COL["orange"], 3)
+        for X in f.bad:
+            self.view.outline(tmp, X, COL["red"], 4)
+        for X in MAP_POLY:
+            dots = None if X in done else [(v, v in f.domains[X]) for v in self.values[X]]
+            self.view.label(tmp, X, 15 if X not in ("V", "T") else 13, dots)
+        if f.arc:
+            self._arrow(tmp, f.arc)
+        surf.blit(tmp, origin)
+
+    def _arrow(self, surf, arc):
+        """Mũi tên Xi → Xj của cung đang xét, vẽ lệch dưới nhãn để không che tên vùng."""
+        (ax, ay), (bx, by) = (self.view.pt(MAP_LABEL[X]) for X in arc)
+        d = math.hypot(bx - ax, by - ay) or 1
+        ux, uy = (bx - ax) / d, (by - ay) / d
+        a, b = (ax + ux * 24, ay + uy * 24), (bx - ux * 24, by - uy * 24)
+        if d < 60:
+            a, b = (ax + ux * 14, ay + uy * 14), (bx - ux * 12, by - uy * 12)
+        scaling.line(surf, COL["white"], a, b, 2)
+        scaling.polygon(surf, COL["white"], [(b[0] + ux * 5, b[1] + uy * 5), (b[0] - ux * 5 - uy * 5, b[1] - uy * 5 + ux * 5),
+                                             (b[0] - ux * 5 + uy * 5, b[1] - uy * 5 - ux * 5)])
 
 
 # ##############################################################################
@@ -1264,11 +1462,141 @@ class VacuumBeliefInput(VacuumInput):
         self._hint_and_warning(surf, "Click từng thẻ để thêm / bỏ trạng thái mà robot cho là có thể. Click phòng ở ĐÍCH để đổi.")
 
 
+# ------------------------------------------------------------------ CSP tô màu bản đồ
+class MapInput(_BaseInput):
+    """Đầu vào CSP: số màu, thứ tự biến, các vùng tô sẵn. AC-3 có mặc định riêng (cần vài vùng tô sẵn)."""
+    BT_ORDER = ["WA", "NSW", "T", "NT", "V", "Q", "SA"]             # thứ tự làm Backtracking phải quay lui nhiều
+
+    def __init__(self, rect, algo):
+        super().__init__(rect)
+        self.is_ac3 = algo == "AC3"
+        self.view = MapView((self.rect.x + 24, self.rect.y + 58, 196, 164))
+        x = self.rect.x + 250
+        self.btn_minus = Button((x, self.rect.y + 58, 28, 26), "−")
+        self.btn_plus = Button((x + 74, self.rect.y + 58, 28, 26), "+")
+        self.buttons += [self.btn_minus, self.btn_plus]
+        self.sel, self.hot = None, None
+        self._default()
+
+    def _default(self):
+        self.n = 3
+        self.order = list(ac3.VARIABLES if self.is_ac3 else self.BT_ORDER)
+        self.fixed = {"WA": "Red", "NT": "Green"} if self.is_ac3 else {}
+        self.sel = None
+
+    @property
+    def colors(self):
+        return MAP_COLORS[:self.n]
+
+    def csp(self):
+        return ac3.map_coloring(self.order, self.colors, self.fixed)
+
+    def warning(self):
+        return None                     # bài vô nghiệm vẫn chạy được: thuật toán sẽ trả về failure
+
+    def note(self):
+        for X in self.order:
+            for Y in ac3.NEIGHBORS[X]:
+                if X in self.fixed and self.fixed[X] == self.fixed.get(Y):
+                    return f"{X} và {Y} kề nhau mà tô sẵn cùng màu: không có lời giải."
+        if self.n == 2:
+            return "WA, NT, SA kề nhau từng đôi: 2 màu không đủ."
+        return None
+
+    def _chip(self, i):
+        return pygame.Rect(self.rect.x + 22 + i * 52, self.rect.y + 248, 46, 28)
+
+    def set_colors(self, n):
+        self.n = int(clamp(n, 2, len(MAP_COLORS)))
+        self.fixed = {X: c for X, c in self.fixed.items() if c in self.colors}
+        self.changed = True
+
+    def update(self, dt, mouse, down):
+        self.btn_minus.enabled, self.btn_plus.enabled = self.n > 2, self.n < len(MAP_COLORS)
+        self.hot = self.view.region_at(mouse)
+        super().update(dt, mouse, down)
+
+    def click(self, pos):
+        if self.btn_random.hit(pos):
+            random.shuffle(self.order)
+            k = random.randint(2, 3) if self.is_ac3 else 0
+            self.fixed = {X: random.choice(self.colors) for X in random.sample(self.order, k)}
+            self.sel, self.changed = None, True
+            return True
+        if self.btn_default.hit(pos):
+            self._default()
+            self.changed = True
+            return True
+        for b, d in ((self.btn_minus, -1), (self.btn_plus, 1)):
+            if b.hit(pos):
+                self.set_colors(self.n + d)
+                return True
+        for i in range(len(self.order)):
+            if self._chip(i).collidepoint(pos):
+                if self.sel is None or self.sel == i:
+                    self.sel = i if self.sel is None else None
+                else:                   # click biến thứ 2 -> hoán đổi vị trí
+                    o = self.order
+                    o[self.sel], o[i] = o[i], o[self.sel]
+                    self.sel, self.changed = None, True
+                return True
+        X = self.view.region_at(pos)
+        if X:                           # chưa tô -> màu 1 -> màu 2 -> ... -> chưa tô
+            seq = [None] + self.colors
+            c = seq[(seq.index(self.fixed.get(X)) + 1) % len(seq)]
+            self.fixed.pop(X, None)
+            if c:
+                self.fixed[X] = c
+            self.changed = True
+            return True
+        if self.rect.collidepoint(pos):
+            self.sel = None
+            return True
+        return False
+
+    def key(self, ev):
+        if self.sel is not None and ev.key == pygame.K_ESCAPE:
+            self.sel = None
+            return True
+        return False
+
+    def draw(self, surf, dt, mouse):
+        r = self.rect
+        draw_panel(surf, r, "Đầu vào", COL["orange"], subtitle="số màu, thứ tự biến, vùng tô sẵn")
+        draw_text(surf, "TÔ SẴN (BẤM VÀO VÙNG)", (r.x + 24, r.y + 38), 12, COL["muted"], True)
+        for X in MAP_POLY:
+            col = MAP_RGB[self.fixed[X]] if X in self.fixed else MAP_BLANK
+            self.view.region(surf, X, mix(col, COL["white"], 0.15 if X == self.hot else 0))
+        if self.hot:
+            self.view.outline(surf, self.hot, COL["accent"], 2)
+        for X in MAP_POLY:
+            self.view.label(surf, X, 12)
+        x = r.x + 250
+        draw_text(surf, "SỐ MÀU", (x, r.y + 38), 12, COL["muted"], True)
+        draw_text(surf, str(self.n), (x + 51, self.btn_minus.rect.centery), 17, COL["orange"], True, "center")
+        for i, c in enumerate(self.colors):
+            y = r.y + 106 + i * 24
+            scaling.circle(surf, MAP_RGB[c], (x + 8, y), 7)
+            draw_text(surf, c, (x + 24, y), 13, COL["text"], False, "midleft")
+        draw_text(surf, "THỨ TỰ BIẾN (BẤM 2 Ô ĐỂ ĐỔI CHỖ)", (r.x + 24, r.y + 230), 12, COL["muted"], True)
+        for i, X in enumerate(self.order):
+            c, on, hv = self._chip(i), self.sel == i, self._chip(i).collidepoint(mouse)
+            rrect(surf, mix((58, 78, 150), (82, 106, 190), 1 if hv else 0), c, 8, 2 if on else 1,
+                  COL["orange"] if on else COL["accent"] if hv else COL["border"])
+            draw_text(surf, X, c.center, 13, COL["white"], True, "center")
+        for b in self.buttons:
+            b.draw(surf)
+        hint = (f"{self.hot}: {MAP_NAMES[self.hot]}. Bấm để đổi màu tô sẵn." if self.hot else
+                "Vùng tô sẵn thì domain chỉ còn đúng màu đó. Biến đứng trước được "
+                + ("đưa cung vào queue trước." if self.is_ac3 else "gán trước."))
+        self._hint_and_warning(surf, hint)
+
+
 # ##############################################################################
 # Bảng Code: tô màu cú pháp, highlight dòng đang chạy
 # ##############################################################################
 
-GAME_NAMES = {"puzzle": "8-Puzzle", "vacuum": "Vacuum Robot"}
+GAME_NAMES = {"puzzle": "8-Puzzle", "vacuum": "Vacuum Robot", "map": "Tô màu bản đồ"}
 
 # màu cú pháp
 SYN = dict(
@@ -1433,9 +1761,9 @@ class CodeView:
         done = set()
         for tg in done_tags:
             done.update(self.tag_idx.get(tg, []))
-        if tag in ("return_child", "return_pop", "init_return"):
+        if tag in ("return_child", "return_pop", "init_return", "bt_ret_ok", "bt_ret_res"):
             hcol = COL["green"]
-        elif tag == "return_none":
+        elif tag in ("return_none", "bt_ret_fail", "fc_fail", "mac_fail"):
             hcol = COL["orange"]
         else:
             hcol = COL["accent"]
@@ -1517,15 +1845,18 @@ INPUT_RECT = pygame.Rect(GAP, _ROW3_Y, _LEFT_W, 290)
 PATH_RECT = pygame.Rect(_RIGHT_X, _ROW3_Y, _RIGHT_W, 290)
 PAGE_H = INPUT_RECT.bottom + GAP
 
-GAMES = [("puzzle", "8-Puzzle"), ("vacuum", "Vacuum Robot")]
+GAMES = [("puzzle", "8-Puzzle"), ("vacuum", "Vacuum Robot"), ("map", "Tô màu bản đồ")]
 ALGOS = [("BFS", "BFS"), ("DFS", "DFS"), ("UCS", "UCS"), ("DLS", "DLS"), ("IDS", "IDS"), ("GBFS", "GBFS"),
          ("A*", "A*"), ("RBFS", "RBFS"), ("HC", "Hill Climbing"), ("SA", "Sim. Annealing"), ("LBS", "Local Beam"),
          ("AO", "AND-OR")]
+CSP_ALGOS = [("BT", "Backtracking"), ("BTI", "BT + Inference"), ("AC3", "AC-3")]     # chỉ cho bài tô màu bản đồ
 ENVS = [("full", "Fully Observable"), ("partial", "Partially Observable"), ("sensorless", "Sensorless")]
 ENV_NAMES = dict(ENVS)
 # Belief state: nút "Kết quả" tự tạm dừng sau chừng này bước / giây (không gian belief có thể rất lớn)
 BELIEF_MAX_STEPS, BELIEF_MAX_SECONDS = 20000, 20.0
 ALGO_NAMES = {k: n for k, n in ALGOS}
+ALGO_NAMES.update(CSP_ALGOS)
+ALGO_NAMES.update(BT="Backtracking Search", BTI="Backtracking + Inference")
 ALGO_NAMES.update(SA="Simulated Annealing", LBS="Local Beam Search", AO="AND-OR Search")
 # DLS: giới hạn độ sâu mặc định cho từng trò (giống phần chạy thử của notebook Buoi7)
 # (tên tham số, các giá trị có thể chọn, giá trị mặc định theo trò) - giống phần chạy thử của notebook
@@ -1533,7 +1864,9 @@ PARAMS = {
     "DLS": ("limit", list(range(0, 31)), {"puzzle": 2, "vacuum": 3}),
     "LBS": ("k", list(range(1, 21)), {"puzzle": 10, "vacuum": 2}),
     "AO": ("results", ["erratic", "slide"], {"puzzle": "erratic", "vacuum": "erratic"}),
+    "BTI": ("INFERENCE", ["FC", "MAC"], {"map": "FC"}),
 }
+INFERENCE_NAMES = {"FC": "Forward Checking", "MAC": "MAC (AC-3)"}
 
 STUDENT_NAME = "Mai Quốc Bảo"
 STUDENT_ID = "24110080"
@@ -1565,7 +1898,267 @@ def wrap_text(text, size, width, bold=False):
     return lines
 
 
-class App:
+class CSPPanels:
+    """Phần của App dành cho nhóm CSP (trò "map"): dựng máy chạy và vẽ các bảng từ CSPFrame hiện tại."""
+
+    @property
+    def is_csp(self):
+        return self.game == "map"
+
+    def csp_rebuild(self, snap):
+        inp = self.inp
+        self.machine = CSPMachine(inp.csp(), self.algo, self.param)
+        self.auto = self.fast = self.paused_big = False
+        self.play_states = self.play_real = self.play_msg = None
+        self.step_age = 10.0
+        for lst in (self.var_list, self.arc_list):
+            lst.reset_scroll()
+        self.code.pin_note = True
+        title = f"{ALGO_NAMES[self.algo]} · {GAME_NAMES['map']}" if self.algo != "BTI" else ALGO_NAMES["BTI"]
+        self.code.set_code(csp_code_lines(self.algo, self.param, inp.order, inp.colors, inp.fixed), title)
+        self.code.set_trace(CSP_INIT_TRACE, animate=True, per_line=CODE_LINE_TIME)
+        self.mboard.set_frame(self.machine.frame, self.machine.csp, self.algo, snap=snap)
+
+    def csp_stepped(self, animate, from_line):
+        m = self.machine
+        self.step_age = 0.0
+        for lst in (self.var_list, self.arc_list):
+            lst.reset_scroll()
+        self.mboard.set_frame(m.frame, m.csp, self.algo, m.status is not None)
+        trace, i = m.step_trace()
+        if i < 0:
+            self.code.set_trace(CSP_INIT_TRACE, animate=False)
+        else:
+            self.code.set_trace(trace, animate=animate, per_line=CODE_LINE_TIME, start=min(from_line, i), end=i)
+        if m.status and self.printed_goal is not m:
+            self.printed_goal = m
+            self.print_csp()
+
+    def print_csp(self):
+        """In kết quả ra terminal giống phần chạy thử của backtracking.py / ac3.py."""
+        m, f = self.machine, self.machine.frame
+        name = ALGO_NAMES[self.algo] + (f" ({INFERENCE_NAMES[self.param]})" if self.algo == "BTI" else "")
+        out = [f"\n===== {name} - {GAME_NAMES['map']} ====="]
+        if self.algo == "AC3":
+            out += [f"{X}: {list(f.domains[X])}" for X in m.csp.variables]
+            if m.status == "fail":
+                out.append("Empty domain -> No solution")
+        else:
+            out += [f"{X} = {v}" for X, v in m.result.items()] if m.result else ["No solution"]
+            out.append(f"Calls = {f.calls}, backtracks = {f.backs}")
+        self._print("\n".join(out))
+
+    def csp_status(self):
+        """(chữ, màu, icon) cho ô trạng thái."""
+        m = self.machine
+        if m.status == "ok":
+            return "Có lời giải", COL["green"], "check"
+        if m.status == "open":
+            n = sum(len(d) > 1 for d in m.frame.domains.values())
+            return f"Xong · {n} biến chưa chốt", COL["green"], "check"
+        if m.status == "fail":
+            return "Không có lời giải", COL["orange"], "warn"
+        if m.pos == 0:
+            return "Sẵn sàng · bấm Next", COL["muted"], "next"
+        return "Đang tìm kiếm…", COL["accent"], "play"
+
+    def csp_header(self, s, chip):
+        sub = {"BT": "Quay lui", "BTI": "Quay lui cải thiện", "AC3": "Nhất quán cung"}[self.algo]
+        name = ALGO_NAMES[self.algo] if self.algo != "BTI" else "Backtracking + Inference"
+        draw_text(s, f"{name} — {sub}" if self.algo != "BTI" else name, (chip.x + 16, chip.y + 9), 14, COL["text"], True)
+        if self.algo == "BTI":
+            draw_text(s, "INFERENCE =", (chip.x + 16, chip.y + 37), 11, COL["muted"], False, "midleft")
+            mid = (self.btn_lim_minus.rect.right + self.btn_lim_plus.rect.x) / 2
+            draw_text(s, INFERENCE_NAMES[self.param], (mid, chip.y + 37), 13, COL["orange"], True, "center")
+            self.btn_lim_minus.draw(s)
+            self.btn_lim_plus.draw(s)
+        else:
+            draw_text(s, "Đệ quy · gán từng biến, sai thì quay lui" if self.algo == "BT" else
+                      "Queue các cung · loại giá trị không nhất quán", (chip.x + 16, chip.y + 30), 11, COL["muted"])
+
+    def csp_board(self, s):
+        m, f = self.machine, self.machine.frame
+        draw_panel(s, BOARD_RECT, "Bàn chơi", COL["accent"], subtitle="hai vùng kề nhau phải khác màu",
+                   badge=GAME_NAMES["map"])
+        self.mboard.draw(s, (BOARD_RECT.x + 28, BOARD_RECT.y + 50))
+        ix, iy, iw = self.info_x(), BOARD_RECT.y + 50, self.info_w()
+        draw_text(s, "DOMAIN BAN ĐẦU", (ix, iy), 11, COL["muted"], True)
+        for i, c in enumerate(self.inp.colors):
+            x, y = ix + 8 + (i % 2) * 96, iy + 32 + (i // 2) * 26
+            scaling.circle(s, MAP_RGB[c], (x, y), 7)
+            draw_text(s, c, (x + 15, y), 13, COL["text"], False, "midleft")
+        running = " (đang chạy)" if m.sub else ""
+        if self.algo == "AC3":
+            gone = sum(len(m.csp.domains[X]) - len(f.domains[X]) for X in f.domains)
+            rows = [("Cung đã xét", str(f.arcs) + running), ("Queue", f"{len(f.queue)} cung"),
+                    ("Giá trị đã loại", str(gone)), ("Đang xét", f"({f.arc[0]}, {f.arc[1]})" if f.arc else "—")]
+        else:
+            rows = [("Lời gọi", str(f.calls) + running), ("Đã gán", f"{len(f.assignment)}/{len(m.csp.variables)} biến"),
+                    ("Quay lui", f"{f.backs} lần"),
+                    ("Đang thử", f"{f.var} = {f.value}" if f.value else f.var or "—")]
+        self.draw_info_rows(s, rows)
+        self.draw_status(s, self.csp_status())
+
+    def csp_node(self, s):
+        """Biến (hoặc cung) đang xét + lời giải thích dòng code vừa chạy."""
+        m, f, R = self.machine, self.machine.frame, NODE_RECT
+        arc = f.arc if self.algo == "AC3" else None
+        draw_panel(s, R, "Cung" if self.algo == "AC3" else "Biến", COL["accent"],
+                   subtitle="cung (Xi, Xj) đang xét" if self.algo == "AC3" else "biến đang được gán")
+        card = pygame.Rect(R.x + 18, R.y + 46, 84, 84)
+        x = card.right + 16
+        lines = []
+        if self.algo == "AC3":
+            if arc:
+                for i, X in enumerate(arc):
+                    r = pygame.Rect(card.x, card.y + i * 46, 84, 38)
+                    self._var_card(s, r, X, f.domains[X], COL["orange"] if i == 0 else COL["accent"])
+                lines = [f"Xi = {arc[0]}: " + (", ".join(f.domains[arc[0]]) or "rỗng"),
+                         f"Xj = {arc[1]}: " + (", ".join(f.domains[arc[1]]) or "rỗng")]
+            else:
+                rrect(s, COL["panel2"], card, 12, 1, COL["border"])
+                draw_text(s, "(Xi, Xj)", card.center, 14, COL["muted"], True, "center")
+            head = f"Cung {f.arcs}" if f.arcs else "Chưa bắt đầu"
+        else:
+            d = dict(f.assignment)
+            v = d.get(f.var) or f.value
+            rrect(s, MAP_RGB[v] if f.var in d else mix(COL["panel2"], MAP_RGB[v], 0.45) if v else COL["panel2"], card, 12, 2,
+                  COL["red"] if f.bad else COL["orange"] if f.var else COL["border"])
+            draw_text(s, f.var or "?", (card.centerx, card.centery - (8 if v else 0)), 22, COL["white"], True, "center")
+            if v:
+                draw_text(s, v, (card.centerx, card.centery + 18), 12, COL["white"], True, "center")
+            head = f"Lời gọi {f.calls}" if f.calls else "Chưa bắt đầu"
+            if f.var:
+                near = [f"{X}={d[X]}" for X in m.csp.neighbors[f.var] if X in d]
+                lines = [MAP_NAMES[f.var], "Kề: " + (", ".join(near) if near else "chưa vùng nào có màu")]
+        draw_text(s, head, (x, card.y), 17, COL["text"], True)
+        y = card.y + 28
+        for t in lines:
+            for ln in wrap_text(t, 13, R.right - 14 - x)[:2]:
+                draw_text(s, ln, (x, y), 13, COL["muted"])
+                y += 18
+        msg = f.msg or "Bấm Next để chạy dòng code đầu tiên."
+        if m.status:
+            msg = {"ok": "Mọi biến đã có đúng 1 giá trị và không vi phạm ràng buộc nào.",
+                   "fail": "Domain rỗng: bài toán không có lời giải." if self.algo == "AC3" else
+                           "Đã thử hết mọi khả năng mà không gán được: bài toán không có lời giải.",
+                   "open": "Mọi cung đã nhất quán. Biến còn nhiều giá trị thì phải chọn tiếp, ví dụ bằng Backtracking."}[m.status]
+        y = card.bottom + 12
+        for ln in wrap_text(msg, 13, R.w - 36)[:4]:
+            draw_text(s, ln, (R.x + 18, y), 13, COL["text"])
+            y += 18
+
+    @staticmethod
+    def _var_card(s, r, X, domain, border):
+        """Thẻ nhỏ: tên biến + chấm màu còn lại trong domain."""
+        rrect(s, mix(COL["panel2"], MAP_RGB[domain[0]], 0.7) if len(domain) == 1 else COL["panel2"], r, 9, 2, border)
+        draw_text(s, X, (r.x + 9, r.centery), 14, COL["white"], True, "midleft")
+        for i, c in enumerate(domain if len(domain) > 1 else ()):
+            draw_dot(s, (r.right - 11 - (len(domain) - 1 - i) * 11, r.centery), 4, c, True)
+
+    def csp_lists(self, s):
+        m, f = self.machine, self.machine.frame
+        in_ac3 = self.algo == "AC3" or (f.tag or "").startswith(("ac_", "mac_call"))    # MAC: đang chạy AC-3 bên trong
+        if in_ac3:
+            draw_panel(s, FRONT_RECT, "Queue", COL["orange"],
+                       subtitle="các cung chờ xét · FIFO" if self.algo == "AC3" else "AC-3 chạy trong MAC · FIFO",
+                       badge=f"{len(f.queue)} cung", badge_color=COL["orange"])
+            first_new = len(f.queue) - (f.new_arcs if f.tag == "ac_add" else 0)
+
+            def paint_arc(surf, r, arc, idx):
+                new = idx >= first_new
+                rrect(surf, COL["panel2"], r, 8, 2 if new or idx == 0 else 1,
+                      COL["orange"] if idx == 0 else COL["green"] if new else COL["border"])
+                draw_text(surf, f"{arc[0]} → {arc[1]}", r.center, 13, COL["white"], True, "center")
+            self.arc_list.draw(s, len(f.queue), lambda a, c: f.queue[a:a + c], paint_arc, "Queue đang rỗng")
+        else:
+            draw_panel(s, FRONT_RECT, "Assignment", COL["orange"], subtitle="ngăn xếp các biến đã gán",
+                       badge=f"{len(f.assignment)} biến", badge_color=COL["orange"])
+            items = f.assignment[::-1]                      # biến gán sau cùng (sẽ bị xóa trước) nằm đầu
+
+            def paint_var(surf, r, item, idx):
+                X, v = item
+                rrect(surf, MAP_RGB[v], r, 10, 2, COL["orange"] if idx == 0 else mix(MAP_RGB[v], COL["bg"], 0.35))
+                draw_text(surf, X, (r.centerx, r.centery - 7), 17, COL["white"], True, "center")
+                draw_text(surf, v, (r.centerx, r.centery + 14), 11, COL["white"], True, "center")
+                if idx == 0:
+                    t = pygame.Rect(0, 0, 34, 15)
+                    t.midtop = (r.centerx, r.y - 7)
+                    rrect(surf, COL["orange"], t, 7)
+                    draw_text(surf, "TOP", t.center, 10, COL["white"], True, "center")
+            self.var_list.draw(s, len(items), lambda a, c: items[a:a + c], paint_var, "assignment đang rỗng")
+        self.csp_domains(s)
+
+    def csp_domains(self, s):
+        """Bảng Domain: giá trị còn lại của từng biến; giá trị bị loại thì gạch, vừa bị loại ở dòng này thì viền đỏ."""
+        m, f, R = self.machine, self.machine.frame, EMPTY_RECT
+        prev = (m.frames[m.pos - 2] if m.pos > 1 else m.initial).domains
+        done = dict(f.assignment)
+        draw_panel(s, R, "Domain", COL["gray"], subtitle="giá trị còn lại của từng biến",
+                   badge=f"{sum(map(len, f.domains.values()))} giá trị", badge_color=COL["gray"])
+        cw, ch = (R.w - 32 - 10) // 2, 34
+        for i, X in enumerate(m.csp.variables):
+            r = pygame.Rect(R.x + 16 + (i // 4) * (cw + 10), R.y + 48 + (i % 4) * (ch + 6), cw, ch)
+            focus = X == (f.arc[0] if f.arc else f.var)
+            border = (COL["red"] if X in f.bad or not f.domains[X] else COL["orange"] if focus else
+                      COL["accent"] if f.arc and X == f.arc[1] else COL["border"])
+            rrect(s, COL["panel2"], r, 9, 2 if border != COL["border"] else 1, border)
+            draw_text(s, X, (r.x + 11, r.centery), 14, COL["text"], True, "midleft")
+            if not f.domains[X]:
+                draw_text(s, "rỗng", (r.right - 10, r.centery), 12, COL["red"], True, "midright")
+            for j, c in enumerate(m.csp.domains[X]):
+                q = pygame.Rect(r.x + 54 + j * 27, r.centery - 10, 20, 20)
+                if c in f.domains[X]:
+                    ring = done.get(X) == c or (X == f.var and f.value == c) or (focus and f.value == c)
+                    rrect(s, MAP_RGB[c], q, 5, 2 if ring else 0, COL["white"])
+                else:
+                    just = c in prev[X]
+                    rrect(s, mix(COL["panel2"], MAP_RGB[c], 0.22), q, 5, 2 if just else 1,
+                          COL["red"] if just else mix(COL["panel2"], MAP_RGB[c], 0.5))
+                    scaling.line(s, COL["red"] if just else COL["muted"], (q.x + 4, q.bottom - 5), (q.right - 5, q.y + 4), 2)
+
+    def csp_solution(self, s):
+        m, f, R = self.machine, self.machine.frame, PATH_RECT
+        status = m.status
+        draw_panel(s, R, "Lời giải" if self.algo != "AC3" else "Kết quả", COL["green"],
+                   subtitle="giá trị của từng biến" if self.algo != "AC3" else "domain sau khi chạy AC-3",
+                   badge={"ok": "hợp lệ", "open": "nhất quán cung", "fail": "vô nghiệm"}.get(status),
+                   badge_color=COL["orange"] if status == "fail" else COL["green"])
+        if status is None:
+            draw_text(s, "Chưa chạy xong — kết quả sẽ hiện ở đây.", (R.centerx, R.centery + 10), 14, COL["muted"], False, "center")
+            return
+        values = f.domains if self.algo == "AC3" else {X: (v,) for X, v in (m.result or {}).items()}
+        cw, ch, gap = 118, 44, 8
+        for i, X in enumerate(m.csp.variables if values else ()):
+            r = pygame.Rect(R.x + 18 + (i % 4) * (cw + gap), R.y + 52 + (i // 4) * (ch + gap), cw, ch)
+            d = values[X]
+            rrect(s, mix(COL["panel2"], MAP_RGB[d[0]], 0.75) if len(d) == 1 else COL["panel2"], r, 10, 1,
+                  COL["red"] if not d else COL["border"])
+            draw_text(s, X, (r.x + 11, r.centery), 15, COL["white"], True, "midleft")
+            if len(d) == 1:
+                draw_text(s, d[0], (r.right - 11, r.centery), 13, COL["white"], True, "midright")
+            elif not d:
+                draw_text(s, "rỗng", (r.right - 11, r.centery), 13, COL["red"], True, "midright")
+            for j, c in enumerate(d if len(d) > 1 else ()):
+                draw_dot(s, (r.right - 15 - (len(d) - 1 - j) * 15, r.centery), 5.5, c, True)
+        if not values:
+            draw_text(s, "BACKTRACK trả về failure: không có cách tô màu nào hợp lệ.", (R.centerx, R.y + 100), 14,
+                      COL["orange"], True, "center")
+        y = R.y + 172
+        if self.algo == "AC3":
+            gone = sum(len(m.csp.domains[X]) - len(f.domains[X]) for X in f.domains)
+            stats = [("Số cung đã xét", f.arcs), ("Số giá trị đã loại", gone), ("Số dòng code đã chạy", len(m.frames))]
+        else:
+            stats = [("Số lần gọi BACKTRACK", f.calls), ("Số lần quay lui (xóa var = value)", f.backs),
+                     ("Số dòng code đã chạy", len(m.frames))]
+        for k, v in stats:
+            draw_text(s, k, (R.x + 20, y), 14, COL["muted"])
+            draw_text(s, str(v), (R.right - 20, y), 14, COL["text"], True, "topright")
+            scaling.line(s, COL["border"], (R.x + 20, y + 23), (R.right - 20, y + 23))
+            y += 32
+
+
+class App(CSPPanels):
     def __init__(self, screen):
         self.screen = screen
         self.view_h = screen.get_height()
@@ -1618,6 +2211,13 @@ class App:
         for env in ("partial", "sensorless"):
             self.inputs[("puzzle", env)] = PuzzleBeliefInput(INPUT_RECT, env)
             self.inputs[("vacuum", env)] = VacuumBeliefInput(INPUT_RECT, env)
+        for a, _ in CSP_ALGOS[1:]:
+            self.inputs[("map", a)] = MapInput(INPUT_RECT, a)
+        self.inputs[("map", "BT")] = self.inputs[("map", "BTI")]        # dùng chung để dễ so sánh 2 thuật toán
+        self.mboard = MapBoard()
+        self.var_list = CardList(FRONT_RECT, COL["orange"])
+        self.arc_list = CardList(FRONT_RECT, COL["orange"], cw=91, ch=30, gap=8)
+        self.last_algo = {}                 # nhóm thuật toán (CSP hay không) -> thuật toán chọn gần nhất
         self.pboard = PuzzleBoard()
         self.vboard = VacuumBoard()
         self.bboards = {"puzzle": BeliefBoard("puzzle", self.pboard.size, self.pboard.size),
@@ -1646,11 +2246,11 @@ class App:
     # ------------------------------------------------------------ trạng thái
     @property
     def inp(self):
-        return self.inputs[(self.game, self.env)]
+        return self.inputs[(self.game, self.algo if self.is_csp else self.env)]
 
     @property
     def is_belief(self):
-        return self.env != "full"
+        return self.env != "full" and not self.is_csp
 
     @property
     def card_game(self):
@@ -1685,6 +2285,8 @@ class App:
         return max(0, PAGE_H - self.view_h)
 
     def rebuild(self, snap=False):
+        if self.is_csp:
+            return self.csp_rebuild(snap)
         inp = self.inp
         init, goal = inp.initial_state(), inp.goal_state()
         if self.is_belief:
@@ -1738,6 +2340,8 @@ class App:
     def stepped(self, animate=False, from_line=0):
         """Cập nhật giao diện sau khi máy tìm kiếm đổi vị trí.
         animate=True (Node tiếp): highlight chạy lần lượt từ dòng from_line tới dòng cuối của vòng lặp."""
+        if self.is_csp:
+            return self.csp_stepped(animate, from_line)
         m = self.machine
         self.step_age = 0.0
         if m.current is not self._shown_node:
@@ -2065,6 +2669,9 @@ class App:
         if self.blocked or not self.machine.can_next():
             return
         self.auto = False
+        if self.is_csp:                     # đã tính sẵn mọi dòng nên tới kết quả ngay
+            self.machine.run_to_end()
+            return self.stepped()
         self.fast = True
         self.fast_from = (self.machine.cursor, time.perf_counter())
 
@@ -2152,8 +2759,15 @@ class App:
 
     def set_game(self, g):
         if g != self.game:
+            was_csp = self.is_csp
             self.game = g
             self.dd_game.selected = [k for k, _ in self.game_list].index(g)
+            if self.is_csp != was_csp:      # CSP có danh sách thuật toán riêng và không có môi trường
+                self.last_algo[was_csp] = self.algo
+                self.algo_list = CSP_ALGOS if self.is_csp else ALGOS
+                self.algo = self.last_algo.get(self.is_csp, self.algo_list[0][0])
+                self.dd_algo.set_options([n for _, n in self.algo_list], [k for k, _ in self.algo_list].index(self.algo))
+                self.dd_env.locked = "Không áp dụng" if self.is_csp else None
             self.rebuild(snap=True)
 
     def set_env(self, e):
@@ -2210,7 +2824,11 @@ class App:
         """Cuộn bảng dưới chuột trước; nếu bảng đã tới đầu/cuối thì cuộn cả trang (riêng bảng Code thì không)."""
         m = self.machine
         handled = False
-        if FRONT_RECT.collidepoint(pos):
+        if self.is_csp and not CODE_RECT.collidepoint(pos):
+            if FRONT_RECT.collidepoint(pos):
+                f = m.frame
+                handled = self.arc_list.scroll(dy, len(f.queue)) or self.var_list.scroll(dy, len(f.assignment))
+        elif FRONT_RECT.collidepoint(pos):
             handled = self.front_list.scroll(dy, m.frontier_len + (1 if self.algo == "BFS" and m.found and m.found is not m.current else 0))
         elif EMPTY_RECT.collidepoint(pos):
             handled = self.empty_list.scroll(dy, len(m.explored))
@@ -2366,17 +2984,20 @@ class App:
         self.btn_auto.kind = "danger" if self.auto else "success"
         found = m.found is not None
         replaying = self.play_states is not None and self.play_idx < len(self.play_states) - 1
-        self.btn_replay.visible = found and not replaying
+        self.btn_replay.visible = found and not replaying and not self.is_csp
         self.btn_path.visible = found
         ix, iw = self.info_x(), self.info_w()
         half = (iw - 8) // 2
         self.btn_replay.rect = pygame.Rect(ix, BOARD_RECT.y + 286, half, 30)
         self.btn_path.rect = pygame.Rect(ix + half + 8, BOARD_RECT.y + 286, iw - half - 8, 30)
+        self.btn_path.label = "Đường đi"
+        if self.is_csp:
+            self.btn_path.rect, self.btn_path.label = pygame.Rect(ix, BOARD_RECT.y + 286, iw, 30), "Xem kết quả"
         self.slider.rect = pygame.Rect(ix + 4, BOARD_RECT.y + 310, iw - 8, 10)
         for b in self.controls:
             b.update(dt, mouse, down)
         chip = self._chip_rect()
-        slot = (94 if self.is_belief else 66) if self.algo == "AO" else 30          # chỗ hiện giá trị giữa 2 nút
+        slot = (94 if self.is_belief else 66) if self.algo == "AO" else 112 if self.algo == "BTI" else 30     # chỗ hiện giá trị giữa 2 nút
         self.btn_lim_plus.rect = pygame.Rect(chip.right - 14 - 26, chip.y + 26, 26, 22)
         self.btn_lim_minus.rect = pygame.Rect(chip.right - 14 - 26 - 8 - slot - 8 - 26, chip.y + 26, 26, 22)
         has_param = self.algo in PARAMS
@@ -2391,7 +3012,9 @@ class App:
         for dd in self.dropdowns:
             dd.update(dt, mouse)
 
-        (self.pboard if self.game == "puzzle" else self.vboard).update(dt)
+        {"puzzle": self.pboard, "vacuum": self.vboard, "map": self.mboard}[self.game].update(dt)
+        self.var_list.update(dt)
+        self.arc_list.update(dt)
         self.front_list.update(dt)
         self.empty_list.update(dt)
         self.path_list.update(dt)
@@ -2480,6 +3103,10 @@ class App:
             dd.draw(s)
 
         # chip mô tả cấu trúc dữ liệu
+        if self.is_csp:
+            chip = self._chip_rect()
+            rrect(s, COL["panel"], chip, 14, 1, COL["border"])
+            return self.csp_header(s, chip)
         txt, sub = {"BFS": ("Queue · FIFO", "Duyệt theo chiều rộng"),
                     "DFS": ("Stack · LIFO", "Duyệt theo chiều sâu"),
                     "UCS": ("Priority Queue", "Tìm kiếm chi phí đồng nhất"),
@@ -2540,7 +3167,36 @@ class App:
             text += " · không có percept"
         return text
 
+    def draw_info_rows(self, s, rows):
+        ix, iw, y = self.info_x(), self.info_w(), BOARD_RECT.y + 148
+        for k, v in rows:
+            draw_text(s, k, (ix, y), 14, COL["muted"])
+            draw_text(s, v, (ix + iw, y), 14, COL["text"], True, "topright")
+            scaling.line(s, COL["border"], (ix, y + 22), (ix + iw, y + 22))
+            y += 26
+
+    def draw_status(self, s, status):
+        """Ô trạng thái (chữ, màu, icon), hàng nút điều khiển và thanh tốc độ."""
+        ix, iw = self.info_x(), self.info_w()
+        text, color, icon = status
+        pill = pygame.Rect(ix, BOARD_RECT.y + 250, iw, 28)
+        rrect(s, mix(COL["panel"], color, 0.18), pill, 14, 1, mix(COL["panel"], color, 0.6))
+        draw_icon(s, icon, (pill.x + 16, pill.centery), 11, color)
+        draw_text(s, text, (pill.x + 30, pill.centery), 13, color, True, "midleft")
+
+        scaling.line(s, COL["border"], (BOARD_RECT.x + 16, BOARD_RECT.bottom - 68),
+                         (BOARD_RECT.right - 16, BOARD_RECT.bottom - 68))
+        for b in self.controls:
+            b.draw(s)
+        if self.machine.found is None:
+            sr = self.slider.rect
+            draw_text(s, "Tốc độ Auto", (ix, sr.y - 22), 12, COL["muted"], True)
+            draw_text(s, f"{self.steps_per_sec} dòng/giây", (ix + iw, sr.y - 22), 12, COL["text"], True, "topright")
+            self.slider.draw(s)
+
     def draw_board_panel(self, s):
+        if self.is_csp:
+            return self.csp_board(s)
         m = self.machine
         draw_panel(s, BOARD_RECT, "Bàn chơi", COL["accent"], subtitle=self.belief_caption(),
                    badge="8-Puzzle" if self.game == "puzzle" else "Vacuum Robot")
@@ -2553,7 +3209,6 @@ class App:
             self.vboard.draw(s, (BOARD_RECT.x + 28, BOARD_RECT.y + 52))
 
         ix, iy = self.info_x(), BOARD_RECT.y + 50
-        iw = self.info_w()
         draw_text(s, "ĐÍCH (GOAL)", (ix, iy), 11, COL["muted"], True)
         gr = pygame.Rect(ix, iy + 18, 64, 64)
         goal = self.inp.goal_state()
@@ -2585,12 +3240,7 @@ class App:
              str(len(m.explored) - (1 if self.algo == "SA" else 0))),
             ("Hành động", act),
         ]
-        y = iy + 98
-        for k, v in rows:
-            draw_text(s, k, (ix, y), 14, COL["muted"])
-            draw_text(s, v, (ix + iw, y), 14, COL["text"], True, "topright")
-            scaling.line(s, COL["border"], (ix, y + 22), (ix + iw, y + 22))
-            y += 26
+        self.draw_info_rows(s, rows)
 
         # pill trạng thái
         warn = self.inp.warning()
@@ -2637,23 +3287,12 @@ class App:
             text, color, icon = "Sẵn sàng · bấm Next", COL["muted"], "next"
         else:
             text, color, icon = "Đang tìm kiếm…", COL["accent"], "play"
-        pill = pygame.Rect(ix, BOARD_RECT.y + 250, iw, 28)
-        rrect(s, mix(COL["panel"], color, 0.18), pill, 14, 1, mix(COL["panel"], color, 0.6))
-        draw_icon(s, icon, (pill.x + 16, pill.centery), 11, color)
-        draw_text(s, text, (pill.x + 30, pill.centery), 13, color, True, "midleft")
-
-        scaling.line(s, COL["border"], (BOARD_RECT.x + 16, BOARD_RECT.bottom - 68),
-                         (BOARD_RECT.right - 16, BOARD_RECT.bottom - 68))
-        for b in self.controls:
-            b.draw(s)
-        if m.found is None:
-            sr = self.slider.rect
-            draw_text(s, "Tốc độ Auto", (ix, sr.y - 22), 12, COL["muted"], True)
-            draw_text(s, f"{self.steps_per_sec} dòng/giây", (ix + iw, sr.y - 22), 12, COL["text"], True, "topright")
-            self.slider.draw(s)
+        self.draw_status(s, (text, color, icon))
 
     def draw_node_panel(self, s):
         """Node = node vừa được LẤY RA khỏi Frontier (cũng là node mới nhất trong Empty)."""
+        if self.is_csp:
+            return self.csp_node(s)
         m = self.machine
         R = NODE_RECT
         draw_panel(s, R, "Node", COL["accent"],
@@ -2731,6 +3370,8 @@ class App:
             y += 18
 
     def draw_lists(self, s):
+        if self.is_csp:
+            return self.csp_lists(s)
         m = self.machine
         goal = self.inp.goal_state()
         gl = goal if self.game == "puzzle" else None
@@ -2871,6 +3512,8 @@ class App:
             draw_text(s, text, (x, top + (i % per) * lh), size, col, True)
 
     def draw_path_panel(self, s):
+        if self.is_csp:
+            return self.csp_solution(s)
         m = self.machine
         R = PATH_RECT
         if self.algo == "AO":

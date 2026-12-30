@@ -9,6 +9,7 @@
 ## Tính năng
 
 - **Chọn trò chơi và thuật toán** bằng dropdown: 8-Puzzle / Vacuum Robot, BFS / DFS / UCS / DLS / IDS / GBFS / A* / RBFS / Hill Climbing / Simulated Annealing / Local Beam / AND-OR. Với DLS, chỉnh giới hạn độ sâu `limit` bằng nút `−` / `+` ở góc trên phải (hoặc phím `-` / `+`).
+- **Bài toán CSP — Tô màu bản đồ Úc**: Backtracking, Backtracking + Inference (Forward Checking / MAC) và AC-3, xem mục [CSP](#csp-tô-màu-bản-đồ-backtracking-ac-3).
 - **Chọn môi trường** bằng dropdown: *Fully Observable* (mặc định), *Partially Observable*, *Sensorless*. Ở hai môi trường sau, thuật toán tìm kiếm trên **belief state** (tập các trạng thái có thể), xem mục [Partially Observable và Sensorless](#partially-observable-và-sensorless-notebook-buoi12).
 - **Điều khiển từng bước**:
   - `Next` / `Prev`: chạy tới / lùi lại **1 dòng code**.
@@ -120,6 +121,37 @@ Trong app:
 |---|---|
 | ![Partially Observable](screenshots/08_puzzle_partial.png) | ![Sensorless](screenshots/09_vacuum_sensorless.png) |
 
+### CSP: Tô màu bản đồ (Backtracking, AC-3)
+
+Bài toán thỏa mãn ràng buộc không tìm đường đi mà tìm cách **gán giá trị cho các biến**: 7 vùng của nước Úc là 7 biến, mỗi vùng chọn 1 màu trong domain, hai vùng kề nhau phải khác màu. Khi chọn trò *Tô màu bản đồ*, danh sách thuật toán đổi sang nhóm CSP và ô *Môi trường* bị khóa (không áp dụng). Phần này viết theo mã giả trên slide, chưa có notebook.
+
+- **Backtracking**: gán lần lượt từng biến, giá trị nào trùng màu với vùng kề thì bỏ qua, hết giá trị thì quay lui. Mỗi lần *Node tiếp* = 1 lời gọi `BACKTRACK`.
+- **Backtracking + Inference**: sau mỗi lần gán thì gọi `INFERENCE` để thu hẹp domain của các biến khác, có domain rỗng thì quay lui ngay. Chọn *Forward Checking* (chỉ xét các vùng kề) hoặc *MAC* (chạy AC-3 lan truyền tiếp) bằng nút `−` / `+`.
+- **AC-3**: xét từng cung `(Xi, Xj)` trong queue, xóa các giá trị của `Xi` không còn giá trị nào của `Xj` đi cùng được; domain của `Xi` thay đổi thì đưa các cung `(Xk, Xi)` vào lại queue. Mỗi lần *Node tiếp* = 1 cung.
+
+| Bảng | Nội dung khi chạy CSP |
+|---|---|
+| Bàn chơi | Bản đồ: viền cam = biến đang xét (`Xi`), viền xanh = `Xj`, viền đỏ = xung đột hoặc domain rỗng; chấm màu = domain |
+| Biến / Cung | Biến và giá trị đang thử, hoặc cung đang xét, kèm giải thích dòng code vừa chạy |
+| Assignment / Queue | Ngăn xếp các biến đã gán, hoặc queue các cung (AC-3 và MAC) |
+| Domain | Giá trị còn lại của từng biến; giá trị bị loại thì gạch, vừa bị loại thì viền đỏ |
+| Lời giải | Màu của từng vùng, số lần gọi, số lần quay lui |
+| Đầu vào | Số màu (2–4), thứ tự biến (bấm 2 ô để đổi chỗ), vùng tô sẵn (bấm vào vùng trên bản đồ nhỏ) |
+
+Với thứ tự biến mặc định `WA, NSW, T, NT, V, Q, SA` và 3 màu:
+
+| | Số lần gọi `BACKTRACK` | Số lần quay lui |
+|---|---|---|
+| Backtracking | 42 | 34 |
+| + Forward Checking | 24 | 28 |
+| + MAC | 12 | 10 |
+
+AC-3 chỉ thu hẹp domain chứ không chọn giá trị: nếu mọi vùng còn đủ 3 màu thì không xóa được gì, nên mặc định tô sẵn `WA = Red`, `NT = Green` (suy ra được mọi vùng trừ Tasmania). Thử `WA = Red`, `Q = Green` để thấy AC-3 phát hiện bài toán vô nghiệm.
+
+| Backtracking đang chạy | AC-3 đang chạy |
+|---|---|
+| ![Backtracking](screenshots/10_map_backtracking.png) | ![AC-3](screenshots/11_map_ac3.png) |
+
 ### Heuristic h(n) (dùng cho GBFS, A*, RBFS)
 
 - **8-Puzzle**: tổng khoảng cách Manhattan của các ô tới vị trí trong goal (`heuristic_puzzle`, notebook Buoi8). App cho đổi goal nên h được tính theo goal đang chọn (`problems.py`); với goal mặc định dùng đúng hàm của notebook.
@@ -153,7 +185,9 @@ Ví dụ với 8-Puzzle `((1,2,3),(4,0,6),(7,5,8))` → `((1,2,3),(4,5,6),(7,8,0
 ├── and_or_search.py        # notebook Buoi11 chép đủ mọi cell: OR_SEARCH, AND_SEARCH, print_plan (chạy thử: python and_or_search.py)
 ├── bfs_belief.py   # notebook Buoi12 BFS chép đủ mọi cell: belief_actions, predict, update, child_nodes, BFS() (chạy thử: python bfs_belief.py)
 ├── dfs_belief.py   # notebook Buoi12 DFS chép đủ mọi cell: như trên với Stack, DFS()                    (chạy thử: python dfs_belief.py)
-├── stepper.py      # 12 thuật toán chạy từng bước (BFSStepper … AndOrStepper, SearchMachine) + highlight dòng code
+├── backtracking.py # theo slide CSP: BACKTRACKING_SEARCH, bản có INFERENCE, FORWARD_CHECKING, MAC   (chạy thử: python backtracking.py)
+├── ac3.py          # theo slide CSP: lớp CSP, AC_3, RM_INCONSISTENT_VALUES, bài toán tô màu bản đồ Úc (chạy thử: python ac3.py)
+├── stepper.py      # 12 thuật toán chạy từng bước (BFSStepper … AndOrStepper, SearchMachine) và 3 thuật toán CSP (CSPMachine) + highlight dòng code
 ├── scaling.py      # vẽ sắc nét ở độ phân giải thật của cửa sổ (HiDPI): Surface + hàm vẽ theo toạ độ logic, Viewport
 ├── problems.py     # khởi tạo bài toán cho app: trạng thái mặc định, tạo Problem (cả belief), xáo trộn, kiểm tra giải được
 ├── ute_logo.png    # logo trường

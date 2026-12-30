@@ -20,19 +20,25 @@ Simulated Annealing / Local Beam Search / AND-OR Search TỪNG BƯỚC và highl
   GBFSStepper / AStarStepper
         mỗi lần compute() = đúng 1 vòng `while` của GBFS() (gbfs.py) / A_star() (astar.py), dùng chính
         PriorityQueue / insert / pop / find / in_frontier / remove của notebook
+  CSPMachine
+        nhóm CSP (backtracking.py, ac3.py): ghi lại từng dòng code đã chạy của Backtracking / Backtracking +
+        Inference / AC-3 kèm trạng thái lúc đó; mỗi bước = 1 lời gọi BACKTRACK hoặc 1 cung lấy khỏi queue
   SearchMachine
         Next / Prev theo từng dòng code hoặc từng vòng lặp, lưu lịch sử các vòng để lùi lại được
   code_lines / init_trace / step_trace / explain
         nội dung code hiển thị, các dòng code đã chạy trong mỗi vòng (để highlight) và lời giải thích
 """
 import heapq
+import inspect
 import math
 import random
 import time
 from collections import Counter
 
+import ac3
 import and_or_search
 import astar
+import backtracking
 import bfs
 import bfs_belief
 import dfs
@@ -2525,3 +2531,350 @@ def _explain_ao(tag, note):
             return "Tìm được kế hoạch có điều kiện." if "kế hoạch" in note else "Không có kế hoạch nào chắc chắn thành công."
         return "Bắt đầu OR_SEARCH từ trạng thái đầu với path rỗng."
     return ""
+
+
+# ##############################################################################
+# CSP: Backtracking, Backtracking + Inference, AC-3
+# ##############################################################################
+
+class CSPFrame:
+    """Trạng thái ngay sau khi chạy 1 dòng code (đủ để vẽ lại, nên Prev chỉ là quay về frame trước)."""
+    __slots__ = ("tag", "note", "msg", "assignment", "domains", "var", "value", "bad", "arc", "queue", "new_arcs",
+                 "calls", "backs", "arcs", "step", "line")
+
+
+class CSPMachine:
+    """Chạy trước toàn bộ thuật toán CSP và ghi lại 1 CSPFrame cho mỗi dòng code (không gian rất nhỏ nên tức thì).
+    pos = số dòng đã chạy. Cùng cách điều khiển với SearchMachine: next / prev / line_next / line_prev.
+
+    algo: "BT" (Backtracking), "BTI" (Backtracking + Inference, inference = "FC" | "MAC"), "AC3"."""
+
+    def __init__(self, csp, algo, inference=None):
+        self.csp = ac3.copy_csp(csp)            # bản gốc, không đổi: để biết giá trị nào đã bị loại
+        self.algo, self.inference = algo, inference
+        self.frames, self.steps = [], []        # steps[i] = chỉ số frame đầu của bước i
+        self.pos = 0
+        self._cur = dict(assignment={}, domains=ac3.copy_csp(csp).domains, var=None, value=None, bad=(), arc=None,
+                         queue=[], new_arcs=0, calls=0, backs=0, arcs=0)
+        self.initial = self._frame(None, "", "")
+        if algo == "AC3":
+            self.result = self._ac3()
+        else:
+            self._emit("bs_def", "", "Bắt đầu Backtracking Search.")
+            self._emit("bs_ret", "assignment = {}", "Gọi BACKTRACK với assignment rỗng.")
+            self.result = self._backtrack()
+
+    # ---- ghi frame
+    def _frame(self, tag, note, msg):
+        c, f = self._cur, CSPFrame()
+        f.tag, f.note, f.msg = tag, note, msg
+        f.assignment = tuple(c["assignment"].items())
+        f.domains = {X: tuple(d) for X, d in c["domains"].items()}
+        f.queue = tuple(c["queue"])
+        for k in ("var", "value", "bad", "arc", "new_arcs", "calls", "backs", "arcs"):
+            setattr(f, k, c[k])
+        f.step, f.line = len(self.steps) - 1, len(self.frames) - (self.steps[-1] if self.steps else 0)
+        return f
+
+    def _emit(self, tag, note="", msg="", start=False, **state):
+        """1 dòng code vừa chạy. start: dòng này mở đầu một bước mới (Node tiếp)."""
+        self._cur.update(state)
+        if start or not self.steps:
+            self.steps.append(len(self.frames))
+        self.frames.append(self._frame(tag, note, msg))
+
+    # ---- BACKTRACK (backtracking.py), thêm INFERENCE nếu algo = "BTI"
+    def _backtrack(self):
+        c, csp = self._cur, self.csp
+        a = c["assignment"]
+        c["calls"] += 1
+        self._emit("bt_def", f"đã gán {len(a)}/{len(csp.variables)} biến",
+                   f"Lời gọi BACKTRACK thứ {c['calls']}: đã gán {len(a)}/{len(csp.variables)} biến.",
+                   start=c["calls"] > 1, var=None, value=None, bad=())
+        done = len(a) == len(csp.variables)
+        self._emit("bt_complete", str(done), "Mọi biến đã có giá trị." if done else "Còn biến chưa gán → tiếp tục.")
+        if done:
+            self._emit("bt_ret_ok", "", "assignment đã đầy đủ → trả về, đây là lời giải.")
+            return dict(a)
+        var = backtracking.SELECT_UNASSIGNED_VARIABLE(csp, a)
+        self._emit("bt_var", f"var = '{var}'", f"Chọn biến chưa gán đầu tiên theo thứ tự: {var}.", var=var)
+        now = ac3.CSP(csp.variables, c["domains"], csp.neighbors, csp.constraint)
+        for value in backtracking.ORDER_DOMAIN_VALUES(now, var, a):
+            self._emit("bt_for", f"value = '{value}'", f"Thử {var} = {value}.", var=var, value=value, bad=())
+            bad = tuple(X for X in csp.neighbors[var] if X in a and not csp.constraint(var, value, X, a[X]))
+            self._emit("bt_if", str(not bad), f"{var} = {value} trùng màu với {', '.join(bad)} → bỏ qua." if bad
+                       else f"{var} = {value} không trùng màu với vùng kề nào đã tô.", bad=bad)
+            if bad:
+                continue
+            a[var] = value
+            self._emit("bt_add", f"{var} = {value}", f"Thêm {var} = {value} vào assignment.")
+            saved, ok = c["domains"], True
+            if self.algo == "BTI":
+                name = "FORWARD_CHECKING" if self.inference == "FC" else "MAC"
+                self._emit("bt_save", "", "Giữ lại domains hiện tại để khôi phục nếu phải quay lui.")
+                self._emit("bt_inf", name, f"Gọi INFERENCE = {name}.")
+                new = self._forward_checking(var, value) if self.inference == "FC" else self._mac(var, value)
+                ok = new is not None
+                c["domains"] = new if ok else saved     # failure: bỏ domains vừa thu hẹp
+                self._emit("bt_if_inf", str(ok), "INFERENCE thành công." if ok else
+                           "INFERENCE trả về failure → không cần đi sâu thêm.", arc=None, queue=[], bad=())
+                if ok:
+                    self._emit("bt_add_inf", "", "Dùng domains đã thu hẹp cho các lời gọi sau.")
+            if ok:
+                self._emit("bt_call", "", f"Gọi đệ quy BACKTRACK với {var} = {value}.")
+                result = self._backtrack()
+                c.update(var=var, value=value, bad=())
+                self._emit("bt_if_res", str(result is not None), "Lời gọi con tìm được lời giải." if result is not None
+                           else "Lời gọi con trả về failure.")
+                if result is not None:
+                    self._emit("bt_ret_res", "", "Trả lời giải về cho lời gọi phía trên.")
+                    return result
+            del a[var]
+            c["backs"] += 1
+            self._emit("bt_del", f"xóa {var}", f"Quay lui: xóa {var} = {value} khỏi assignment.")
+            if self.algo == "BTI":
+                self._emit("bt_restore", "", "Khôi phục domains như trước khi gán.", domains=saved)
+        self._emit("bt_ret_fail", "", f"Đã thử hết giá trị của {var} → trả về failure.", value=None, bad=())
+        return None
+
+    # ---- INFERENCE (backtracking.py)
+    def _forward_checking(self, var, value):
+        c, csp = self._cur, self.csp
+        self._emit("inf_def", f"{var} = {value}", f"Xét các vùng kề của {var}.")
+        new = {X: list(d) for X, d in c["domains"].items()}
+        self._emit("inf_copy", "", "Sao chép domains để thu hẹp.", domains=new)
+        new[var] = [value]
+        self._emit("inf_set", "", f"{var} chỉ còn giá trị {value}.")
+        for Xk in csp.neighbors[var]:
+            self._emit("fc_for", f"Xk = '{Xk}'", f"Xét vùng kề {Xk}.", arc=(Xk, var))
+            old = new[Xk]
+            new[Xk] = [y for y in old if csp.constraint(var, value, Xk, y)]
+            gone = [y for y in old if y not in new[Xk]]
+            self._emit("fc_filter", f"loại {gone[0]}" if gone else "không đổi",
+                       f"Loại {gone[0]} khỏi domain của {Xk}." if gone else f"Domain của {Xk} không có {value}.")
+            self._emit("fc_empty", str(not new[Xk]), f"{Xk} không còn giá trị nào!" if not new[Xk]
+                       else f"{Xk} còn {', '.join(new[Xk])}.", bad=() if new[Xk] else (Xk,))
+            if not new[Xk]:
+                self._emit("fc_fail", "", f"Domain của {Xk} rỗng → failure.")
+                return None
+        self._emit("inf_ret", "", "Không có domain nào rỗng → trả về domains đã thu hẹp.", arc=None)
+        return new
+
+    def _mac(self, var, value):
+        c, csp = self._cur, self.csp
+        self._emit("inf_def", f"{var} = {value}", f"Duy trì nhất quán cung sau khi gán {var}.")
+        new = {X: list(d) for X, d in c["domains"].items()}
+        self._emit("inf_copy", "", "Sao chép csp để thu hẹp domains.", domains=new)
+        new[var] = [value]
+        self._emit("inf_set", "", f"{var} chỉ còn giá trị {value}.")
+        queue = [(Xk, var) for Xk in csp.neighbors[var]]
+        self._emit("mac_call", f"{len(queue)} cung", f"Chạy AC-3 với các cung đi tới {var}.", queue=queue,
+                   new_arcs=len(queue))
+        self._ac3_loop(queue, detail=False)
+        empty = tuple(X for X in csp.variables if not new[X])
+        self._emit("mac_empty", str(bool(empty)), f"Domain của {', '.join(empty)} rỗng." if empty
+                   else "Không có domain nào rỗng.", arc=None, bad=empty)
+        if empty:
+            self._emit("mac_fail", "", "Có domain rỗng → failure.")
+            return None
+        self._emit("inf_ret", "", "Trả về domains đã nhất quán cung.")
+        return new
+
+    # ---- AC-3 (ac3.py)
+    def _ac3(self):
+        csp, queue = self.csp, []
+        self._emit("ac_def", "", "Bắt đầu AC-3.")
+        self._emit("ac_none", "True", "Chưa có queue → đưa vào mọi cung.")
+        queue += ac3.all_arcs(csp)
+        self._emit("ac_all", f"{len(queue)} cung", f"Queue ban đầu có {len(queue)} cung (mỗi cặp vùng kề có 2 cung).",
+                   queue=queue)
+        self._ac3_loop(queue, detail=True)
+        self._emit("ac_ret", "", "Queue rỗng → trả về csp với domains đã thu hẹp.", arc=None)
+        return self._cur["domains"]
+
+    def _ac3_loop(self, queue, detail):
+        """Vòng while của AC_3. detail: đi vào từng dòng của RM_INCONSISTENT_VALUES (thuật toán AC-3 riêng);
+        khi AC-3 chạy bên trong MAC thì gộp lại cho gọn."""
+        c, csp = self._cur, self.csp
+        dom = c["domains"]
+        while True:
+            self._emit("ac_while", str(bool(queue)), f"Queue còn {len(queue)} cung." if queue else
+                       "Queue rỗng → dừng.", start=detail, arc=None, bad=(), new_arcs=0)
+            if not queue:
+                return
+            Xi, Xj = queue.pop(0)
+            c["arcs"] += 1
+            self._emit("ac_pop", f"({Xi}, {Xj})", f"Lấy cung ({Xi}, {Xj}) ra khỏi queue.", arc=(Xi, Xj))
+            gone = [x for x in dom[Xi] if not any(csp.constraint(Xi, x, Xj, y) for y in dom[Xj])]
+            if detail:
+                self._emit("ac_if", "gọi hàm", f"Mỗi màu của {Xi} có màu nào của {Xj} khác nó không?")
+                self._emit("rm_def", f"Xi = {Xi}, Xj = {Xj}", f"Kiểm tra domain của {Xi} so với {Xj}.")
+                self._emit("rm_init", "", "Chưa xóa giá trị nào.")
+                for x in list(dom[Xi]):
+                    self._emit("rm_for", f"x = '{x}'", f"Xét {Xi} = {x}.", value=x)
+                    ok = [y for y in dom[Xj] if csp.constraint(Xi, x, Xj, y)]
+                    self._emit("rm_if", str(not ok), f"{Xi} = {x} đi được với {Xj} = {ok[0]} → giữ lại." if ok else
+                               f"Không còn màu nào của {Xj} khác {x} → xóa {x}.")
+                    if not ok:
+                        dom[Xi].remove(x)
+                        self._emit("rm_del", f"xóa {x}", f"Xóa {x} khỏi domain của {Xi}.",
+                                   bad=() if dom[Xi] else (Xi,))
+                        self._emit("rm_set", "", "Ghi nhận đã có giá trị bị xóa.")
+                self._emit("rm_ret", str(bool(gone)), f"Domain của {Xi} " + ("đã thay đổi." if gone else "không đổi."),
+                           value=None)
+            else:
+                dom[Xi][:] = [x for x in dom[Xi] if x not in gone]
+            self._emit("ac_if", str(bool(gone)) + ("" if detail or not gone else f" · loại {', '.join(gone)}"),
+                       f"Domain của {Xi} vừa bị thu hẹp → phải xét lại các vùng kề {Xi}." if gone else
+                       f"Domain của {Xi} không đổi → sang cung tiếp theo.", bad=() if dom[Xi] else (Xi,))
+            if not gone:
+                continue
+            groups = [[Xk] for Xk in csp.neighbors[Xi]] if detail else [csp.neighbors[Xi]]
+            for g in groups:
+                self._emit("ac_for", f"Xk = '{g[0]}'" if detail else ", ".join(g),
+                           f"Vùng kề của {Xi}: {', '.join(g)}.")
+                queue += [(Xk, Xi) for Xk in g]
+                c["new_arcs"] += len(g)
+                self._emit("ac_add", f"+({g[0]}, {Xi})" if detail else f"+{len(g)} cung",
+                           f"Thêm {', '.join(f'({Xk}, {Xi})' for Xk in g)} vào cuối queue.")
+
+    # ---- thông tin
+    @property
+    def frame(self):
+        return self.frames[self.pos - 1] if self.pos else self.initial
+
+    @property
+    def status(self):
+        """None: đang chạy; "ok": có lời giải; "fail": vô nghiệm; "open": AC-3 xong nhưng còn biến nhiều giá trị."""
+        if self.pos < len(self.frames):
+            return None
+        if self.algo != "AC3":
+            return "ok" if self.result is not None else "fail"
+        sizes = [len(d) for d in self.result.values()]
+        return "fail" if 0 in sizes else "ok" if max(sizes) == 1 else "open"
+
+    @property
+    def found(self):
+        return self.status in ("ok", "open") or None
+
+    @property
+    def cursor(self):
+        """Số bước đã chạy xong."""
+        f = self.frame
+        return 0 if not self.pos else f.step + (0 if self.sub else 1)
+
+    @property
+    def sub(self):
+        """Số dòng đã chạy của bước đang dở (0: đang ở ranh giới giữa 2 bước)."""
+        return 0 if not self.pos or self.pos == self._end(self.frame.step) else self.frame.line + 1
+
+    def _end(self, step):
+        return self.steps[step + 1] if step + 1 < len(self.steps) else len(self.frames)
+
+    def step_trace(self):
+        """(trace của bước đang chạy, chỉ số dòng vừa chạy) cho bảng Code."""
+        f = self.frame
+        if f.tag is None:
+            return [], -1
+        a = self.steps[f.step]
+        return [(g.tag, g.note) for g in self.frames[a:self._end(f.step)]], f.line
+
+    # ---- điều khiển
+    def can_next(self):
+        return self.pos < len(self.frames)
+
+    def can_prev(self):
+        return self.pos > 0
+
+    def line_next(self):
+        if not self.can_next():
+            return False
+        self.pos += 1
+        return True
+
+    def line_prev(self):
+        if not self.can_prev():
+            return False
+        self.pos -= 1
+        return True
+
+    def next(self):
+        """Chạy tới hết bước hiện tại."""
+        if not self.can_next():
+            return False
+        self.pos = self._end(self.frames[self.pos].step)
+        return True
+
+    def prev(self):
+        """Lùi về đầu bước đang chạy (hoặc đầu bước trước)."""
+        if not self.can_prev():
+            return False
+        self.pos = self.steps[self.frame.step]
+        return True
+
+    def run_to_end(self, budget=None):
+        self.pos = len(self.frames)
+
+
+# ---- code hiển thị: lấy thẳng từ backtracking.py / ac3.py nên luôn khớp với file; mỗi dòng khớp mẫu thì có tag
+_BT_TAGS = [("def BACKTRACK", "bt_def"), ("if is_complete", "bt_complete"), ("return assignment", "bt_ret_ok"),
+            ("var = SELECT", "bt_var"), ("for value in", "bt_for"), ("if is_consistent", "bt_if"),
+            ("assignment[var] = value", "bt_add"), ("domains = csp.domains", "bt_save"),
+            ("inferences = INFERENCE", "bt_inf"), ("if inferences != failure", "bt_if_inf"),
+            ("csp.domains = inferences", "bt_add_inf"), ("result = BACKTRACK", "bt_call"), ("INFERENCE)", "bt_call"),
+            ("if result != failure", "bt_if_res"), ("return result", "bt_ret_res"), ("del assignment[var]", "bt_del"),
+            ("csp.domains = domains", "bt_restore"), ("return failure", "bt_ret_fail")]
+_BS_TAGS = [("def ", "bs_def"), ("return ", "bs_ret")]
+_FC_TAGS = [("def ", "inf_def"), ("new = copy_csp", "inf_copy"), ("new.domains[var] =", "inf_set"),
+            ("for Xk in", "fc_for"), ("new.domains[Xk] = [", "fc_filter"), ("if csp.constraint", "fc_filter"),
+            ("if new.domains[Xk] ==", "fc_empty"), ("return failure", "fc_fail"), ("return new.domains", "inf_ret")]
+_MAC_TAGS = [("def ", "inf_def"), ("new = copy_csp", "inf_copy"), ("new.domains[var] =", "inf_set"),
+             ("AC_3(new", "mac_call"), ("if any(", "mac_empty"), ("return failure", "mac_fail"),
+             ("return new.domains", "inf_ret")]
+_AC_TAGS = [("def ", "ac_def"), ("if queue is None", "ac_none"), ("queue = all_arcs", "ac_all"),
+            ("while ", "ac_while"), ("Xi, Xj = REMOVE_FIRST", "ac_pop"), ("if RM_INCONSISTENT", "ac_if"),
+            ("for Xk in", "ac_for"), ("queue.append", "ac_add"), ("return csp", "ac_ret")]
+_RM_TAGS = [("def ", "rm_def"), ("removed = False", "rm_init"), ("for x in", "rm_for"), ("if not any(", "rm_if"), ("for y in", "rm_if"),
+            ("csp.domains[Xi].remove", "rm_del"), ("removed = True", "rm_set"), ("return removed", "rm_ret")]
+
+
+def _tagged_source(func, tags):
+    return [(line, next((t for pat, t in tags if line.strip().startswith(pat)), None))
+            for line in inspect.getsource(func).rstrip().split("\n")]
+
+
+def csp_code_lines(algo, inference, order, colors, fixed):
+    """Code của thuật toán CSP + phần khởi tạo bài toán tô màu theo đầu vào hiện tại."""
+    gap = [("", None)]
+    if algo == "AC3":
+        out = ([("# hàm thuật toán AC-3", None)] + _tagged_source(ac3.AC_3, _AC_TAGS) + gap
+               + [("# xóa giá trị của Xi không nhất quán với Xj", None)]
+               + _tagged_source(ac3.RM_INCONSISTENT_VALUES, _RM_TAGS))
+        call = "AC_3(csp)"
+    elif algo == "BT":
+        out = ([("# hàm thuật toán Backtracking Search", None)] + _tagged_source(backtracking.BACKTRACKING_SEARCH, _BS_TAGS)
+               + gap + _tagged_source(backtracking.BACKTRACK, _BT_TAGS))
+        call = "assignment = BACKTRACKING_SEARCH(csp)"
+    else:
+        out = ([("# Backtracking Search cải thiện bằng INFERENCE", None)]
+               + _tagged_source(backtracking.BACKTRACKING_SEARCH_INFERENCE, _BS_TAGS) + gap
+               + _tagged_source(backtracking.BACKTRACK_INFERENCE, _BT_TAGS) + gap)
+        if inference == "FC":
+            out += [("# INFERENCE = Forward Checking", None)] + _tagged_source(backtracking.FORWARD_CHECKING, _FC_TAGS)
+        else:
+            out += ([("# INFERENCE = MAC (chạy AC-3 sau mỗi lần gán)", None)] + _tagged_source(backtracking.MAC, _MAC_TAGS)
+                    + gap + _tagged_source(ac3.AC_3, _AC_TAGS))
+        call = f"BACKTRACKING_SEARCH_INFERENCE(csp, {'FORWARD_CHECKING' if inference == 'FC' else 'MAC'})"
+    fx = [f'"{X}": "{v}"' for X, v in fixed.items()]
+    fx = [", ".join(fx[i:i + 3]) for i in range(0, len(fx), 3)] or [""]         # 3 vùng 1 dòng cho vừa bảng Code
+    fx = [("fixed = {" if i == 0 else "         ") + t + ("}" if i == len(fx) - 1 else ",") for i, t in enumerate(fx)]
+    out += gap + [("# Bài toán tô màu bản đồ Úc (fixed: vùng đã tô sẵn)", None),
+                  ("order = [" + ", ".join(f'"{X}"' for X in order) + "]", "setup_init"),
+                  ("colors = [" + ", ".join(f'"{x}"' for x in colors) + "]", "setup_init"),
+                  *((t, "setup_goal") for t in fx),
+                  ("csp = map_coloring(order, colors, fixed)", "setup_problem"),
+                  (call, "call")]
+    return out
+
+
+CSP_INIT_TRACE = [("setup_init", ""), ("setup_goal", ""), ("setup_problem", ""), ("call", "")]
